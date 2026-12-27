@@ -1,6 +1,6 @@
 {
   "name": "lukit-plugin-screenshot",
-  "version": "0.1.39",
+  "version": "0.1.40",
   "private": true,
   "type": "module",
   "description": "对标 PixPin 的全功能 Lukit 截图插件（Rust WASM 内核 + 智能选区/取色/标注/贴图/离线 OCR/滚动长截图/GIF 录屏）",

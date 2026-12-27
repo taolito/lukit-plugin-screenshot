@@ -267,8 +267,8 @@ async function toggleAllPinsVisibility(): Promise<void> {
           runtime.hiddenPins[pin.label] = {
             x: b?.physicalX ?? Math.round(pin.x),
             y: b?.physicalY ?? Math.round(pin.y),
-            width: b?.physicalWidth ?? Math.max(80, Math.round(pin.width)),
-            height: b?.physicalHeight ?? Math.max(60, Math.round(pin.height)),
+            width: b?.physicalWidth ?? Math.max(24, Math.round(pin.width)),
+            height: b?.physicalHeight ?? Math.max(24, Math.round(pin.height)),
             ignoreCursor: passthroughSet.has(pin.label),
           };
           await lukit.window.hide({ target: "plugin", label: pin.label }).catch(() => {});
@@ -311,13 +311,16 @@ async function toggleAllPinsVisibility(): Promise<void> {
                 label: pin.label,
                 x: saved.x,
                 y: saved.y,
-                width: Math.max(80, saved.width),
-                height: Math.max(60, saved.height),
+                width: Math.max(24, saved.width),
+                height: Math.max(24, saved.height),
                 unit: "physical",
               })
               .catch(() => {});
             delete runtime.hiddenPins[pin.label];
           }
+          await lukit.window
+            .setAlwaysOnTop(true, { label: pin.label, aboveTaskbar: true })
+            .catch(() => {});
         })
       );
       await savePinRuntimeState(lukit, runtime);

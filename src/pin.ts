@@ -107,8 +107,8 @@ function updateImageElement(): void {
 async function applyZoom(nextZoom: number): Promise<void> {
   const clamped = Math.min(5, Math.max(0.2, Math.round(nextZoom * 20) / 20));
   state.zoom = clamped;
-  const targetW = Math.max(80, Math.round(state.naturalWidth * state.zoom));
-  const targetH = Math.max(60, Math.round(state.naturalHeight * state.zoom));
+  const targetW = Math.max(24, Math.round(state.naturalWidth * state.zoom));
+  const targetH = Math.max(24, Math.round(state.naturalHeight * state.zoom));
   try {
     await lukit.window.setBounds({
       label: getSelfLabel(),
@@ -257,8 +257,8 @@ async function hidePin(): Promise<void> {
     runtime.hiddenPins[selfLabel] = {
       x: b.physicalX,
       y: b.physicalY,
-      width: Math.max(80, b.physicalWidth),
-      height: Math.max(60, b.physicalHeight),
+      width: Math.max(24, b.physicalWidth),
+      height: Math.max(24, b.physicalHeight),
       ignoreCursor: state.ignoreCursor,
     };
     await savePinRuntimeState(lukit, runtime);
@@ -357,16 +357,18 @@ async function init(): Promise<void> {
   state.naturalWidth = initW;
   state.naturalHeight = initH;
 
-  // Snap to exact 1:1 physical pixels on any monitor/DPI
+  // Snap to exact 1:1 physical pixels on any monitor/DPI and keep above Windows taskbar
   try {
+    const selfLabel = getSelfLabel();
     await lukit.window.setBounds({
-      label: getSelfLabel(),
+      label: selfLabel,
       ...(initX !== undefined && Number.isFinite(initX) ? { x: initX } : {}),
       ...(initY !== undefined && Number.isFinite(initY) ? { y: initY } : {}),
-      width: Math.max(80, initW),
-      height: Math.max(60, initH),
+      width: Math.max(24, initW),
+      height: Math.max(24, initH),
       unit: "physical",
     });
+    await lukit.window.setAlwaysOnTop(true, { label: selfLabel, aboveTaskbar: true }).catch(() => {});
   } catch {
     // ignore
   }
