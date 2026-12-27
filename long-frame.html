@@ -1,0 +1,251 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <title>选区框</title>
+    <style>
+      html,
+      body {
+        margin: 0;
+        padding: 0;
+        width: 100%;
+        height: 100%;
+        overflow: hidden;
+        background: transparent;
+        pointer-events: none;
+        user-select: none;
+      }
+
+      body.is-draggable,
+      body.is-draggable .frame {
+        pointer-events: auto;
+        cursor: move;
+      }
+
+      .frame {
+        position: fixed;
+        inset: 0;
+        box-sizing: border-box;
+        border: 2px solid #00a8ff;
+        box-shadow:
+          inset 0 0 0 1px rgba(255, 255, 255, 0.7),
+          0 0 0 1px rgba(0, 0, 0, 0.35);
+        pointer-events: none;
+      }
+
+      body.is-draggable .frame {
+        background: rgba(0, 168, 255, 0.04);
+      }
+
+      body.is-gif .frame {
+        border: 2px dashed #ef4444;
+        box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.4);
+      }
+
+      body.is-gif.is-draggable .frame {
+        background: rgba(239, 68, 68, 0.04);
+      }
+
+      .drag-hint {
+        display: none;
+        position: fixed;
+        left: 50%;
+        top: 50%;
+        transform: translate(-50%, -50%);
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: rgba(16, 20, 28, 0.84);
+        color: #f8fafc;
+        font-family: "Segoe UI", "Microsoft YaHei UI", sans-serif;
+        font-size: 12px;
+        white-space: nowrap;
+        border: 1px solid rgba(0, 168, 255, 0.65);
+        box-shadow: 0 4px 14px rgba(0, 0, 0, 0.35);
+        pointer-events: none;
+        z-index: 2;
+      }
+
+      body.is-gif .drag-hint {
+        border-color: rgba(239, 68, 68, 0.65);
+      }
+
+      body.is-draggable .drag-hint {
+        display: block;
+      }
+
+      .corner {
+        position: fixed;
+        width: 10px;
+        height: 10px;
+        border-color: #ffffff;
+        border-style: solid;
+        pointer-events: none;
+        z-index: 1;
+      }
+
+      body.is-gif .corner {
+        border-color: #ef4444;
+      }
+
+      /* 编辑态显示 8 点拖拽手柄，隐藏静态角标避免重叠 */
+      body.is-draggable .corner {
+        display: none;
+      }
+
+      .corner.tl {
+        top: 0;
+        left: 0;
+        border-width: 2px 0 0 2px;
+      }
+      .corner.tr {
+        top: 0;
+        right: 0;
+        border-width: 2px 2px 0 0;
+      }
+      .corner.bl {
+        bottom: 0;
+        left: 0;
+        border-width: 0 0 2px 2px;
+      }
+      .corner.br {
+        bottom: 0;
+        right: 0;
+        border-width: 0 2px 2px 0;
+      }
+
+      /* 8 方向缩放热区（长截图与录制就绪态通用） */
+      .resize-zone {
+        display: none;
+        position: fixed;
+        pointer-events: auto;
+        z-index: 3;
+      }
+
+      body.is-draggable .resize-zone {
+        display: block;
+      }
+
+      .resize-zone.edge-n {
+        top: 0;
+        left: 14px;
+        right: 14px;
+        height: 9px;
+        cursor: ns-resize;
+      }
+      .resize-zone.edge-s {
+        bottom: 0;
+        left: 14px;
+        right: 14px;
+        height: 9px;
+        cursor: ns-resize;
+      }
+      .resize-zone.edge-w {
+        left: 0;
+        top: 14px;
+        bottom: 14px;
+        width: 9px;
+        cursor: ew-resize;
+      }
+      .resize-zone.edge-e {
+        right: 0;
+        top: 14px;
+        bottom: 14px;
+        width: 9px;
+        cursor: ew-resize;
+      }
+
+      .resize-zone.corner-nw {
+        top: 0;
+        left: 0;
+        width: 14px;
+        height: 14px;
+        cursor: nwse-resize;
+        z-index: 4;
+      }
+      .resize-zone.corner-ne {
+        top: 0;
+        right: 0;
+        width: 14px;
+        height: 14px;
+        cursor: nesw-resize;
+        z-index: 4;
+      }
+      .resize-zone.corner-sw {
+        bottom: 0;
+        left: 0;
+        width: 14px;
+        height: 14px;
+        cursor: nesw-resize;
+        z-index: 4;
+      }
+      .resize-zone.corner-se {
+        bottom: 0;
+        right: 0;
+        width: 14px;
+        height: 14px;
+        cursor: nwse-resize;
+        z-index: 4;
+      }
+
+      /* 可视白芯手柄（长截图蓝边 / 录制红边，对齐截图选区风格） */
+      .resize-dot {
+        display: none;
+        position: fixed;
+        width: 8px;
+        height: 8px;
+        box-sizing: border-box;
+        background: #ffffff;
+        border: 1.5px solid #00a8ff;
+        border-radius: 1.5px;
+        box-shadow: 0 1px 3px rgba(0, 0, 0, 0.45);
+        pointer-events: none;
+        z-index: 5;
+      }
+
+      body.is-gif .resize-dot {
+        border-color: #ef4444;
+      }
+
+      body.is-draggable .resize-dot {
+        display: block;
+      }
+
+      .resize-dot.nw { top: 0; left: 0; }
+      .resize-dot.n { top: 0; left: 50%; transform: translateX(-50%); }
+      .resize-dot.ne { top: 0; right: 0; }
+      .resize-dot.e { right: 0; top: 50%; transform: translateY(-50%); }
+      .resize-dot.se { bottom: 0; right: 0; }
+      .resize-dot.s { bottom: 0; left: 50%; transform: translateX(-50%); }
+      .resize-dot.sw { bottom: 0; left: 0; }
+      .resize-dot.w { left: 0; top: 50%; transform: translateY(-50%); }
+    </style>
+  </head>
+  <body>
+    <div class="frame"></div>
+    <div class="drag-hint">拖动移动 · 拖拽边缘/角点调整大小</div>
+    <div class="corner tl"></div>
+    <div class="corner tr"></div>
+    <div class="corner bl"></div>
+    <div class="corner br"></div>
+
+    <div class="resize-zone edge-n" data-dir="n"></div>
+    <div class="resize-zone edge-s" data-dir="s"></div>
+    <div class="resize-zone edge-w" data-dir="w"></div>
+    <div class="resize-zone edge-e" data-dir="e"></div>
+    <div class="resize-zone corner-nw" data-dir="nw"></div>
+    <div class="resize-zone corner-ne" data-dir="ne"></div>
+    <div class="resize-zone corner-sw" data-dir="sw"></div>
+    <div class="resize-zone corner-se" data-dir="se"></div>
+
+    <div class="resize-dot nw"></div>
+    <div class="resize-dot n"></div>
+    <div class="resize-dot ne"></div>
+    <div class="resize-dot e"></div>
+    <div class="resize-dot se"></div>
+    <div class="resize-dot s"></div>
+    <div class="resize-dot sw"></div>
+    <div class="resize-dot w"></div>
+
+    <script type="module" src="/src/long-frame.ts"></script>
+  </body>
+</html>

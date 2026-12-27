@@ -1,0 +1,319 @@
+{
+  "id": "screenshot",
+  "name": "截图",
+  "version": "0.1.39",
+  "description": "对标 PixPin 的专业级截图与贴图工具：智能窗口与 UI 控件吸附、取色放大镜、Rust WASM 马赛克/模糊标注、多窗口置顶贴图、离线 OCR 识字、滚动长截图与 GIF 录屏。",
+  "author": "taolito",
+  "icon": "icon.svg",
+  "entry": "index.html",
+  "settingsEntry": "settings.html",
+  "pages": [
+    {
+      "id": "main",
+      "kind": "main",
+      "entry": "index.html",
+      "title": "截图主入口",
+      "default": true,
+      "shortcut": {
+        "allow": false
+      }
+    },
+    {
+      "id": "capture",
+      "kind": "window",
+      "entry": "overlay.html#mode=capture",
+      "title": "截图",
+      "windowMode": {
+        "mode": "fullscreen-overlay",
+        "entry": "overlay.html#mode=capture",
+        "display": "virtual",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": true,
+        "reusable": true,
+        "performanceProfile": "high",
+        "hideOnBlur": false
+      },
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+A"
+      }
+    },
+    {
+      "id": "ocr",
+      "kind": "window",
+      "entry": "overlay.html#mode=ocr",
+      "title": "截图识字 (OCR)",
+      "windowMode": {
+        "mode": "fullscreen-overlay",
+        "entry": "overlay.html#mode=ocr",
+        "display": "virtual",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": true,
+        "reusable": true,
+        "performanceProfile": "high",
+        "hideOnBlur": false
+      },
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+O"
+      }
+    },
+    {
+      "id": "long-capture",
+      "kind": "window",
+      "entry": "overlay.html#mode=long",
+      "title": "滚动长截图",
+      "windowMode": {
+        "mode": "fullscreen-overlay",
+        "entry": "overlay.html#mode=long",
+        "display": "virtual",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": true,
+        "reusable": true,
+        "performanceProfile": "high",
+        "hideOnBlur": false
+      },
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+L"
+      }
+    },
+    {
+      "id": "gif-record",
+      "kind": "window",
+      "entry": "overlay.html#mode=gif",
+      "title": "录制",
+      "windowMode": {
+        "mode": "fullscreen-overlay",
+        "entry": "overlay.html#mode=gif",
+        "display": "virtual",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": true,
+        "reusable": true,
+        "performanceProfile": "high",
+        "hideOnBlur": false
+      },
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+G"
+      }
+    },
+    {
+      "id": "pin-clipboard",
+      "kind": "main",
+      "entry": "index.html",
+      "title": "剪贴板贴图",
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+T"
+      }
+    },
+    {
+      "id": "pin-toggle-passthrough",
+      "kind": "main",
+      "entry": "index.html",
+      "title": "切换贴图穿透",
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+Shift+P"
+      }
+    },
+    {
+      "id": "pin-toggle-visibility",
+      "kind": "main",
+      "entry": "index.html",
+      "title": "隐藏/显示全部贴图",
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+Shift+H"
+      }
+    },
+    {
+      "id": "overlay",
+      "kind": "window",
+      "entry": "overlay.html",
+      "title": "截图选区",
+      "windowMode": {
+        "mode": "fullscreen-overlay",
+        "entry": "overlay.html",
+        "display": "virtual",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": true,
+        "reusable": true,
+        "performanceProfile": "high",
+        "hideOnBlur": false
+      },
+      "shortcut": {
+        "allow": false
+      }
+    },
+    {
+      "id": "pin",
+      "kind": "window",
+      "entry": "pin.html",
+      "title": "贴图",
+      "windowMode": {
+        "mode": "custom",
+        "entry": "pin.html",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": true,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": false,
+        "reusable": false,
+        "performanceProfile": "balanced"
+      },
+      "shortcut": {
+        "allow": false
+      }
+    },
+    {
+      "id": "settings",
+      "kind": "window",
+      "entry": "settings.html",
+      "title": "截图设置",
+      "windowMode": {
+        "mode": "custom",
+        "entry": "settings.html",
+        "width": 580,
+        "height": 640,
+        "anchor": "center",
+        "decorations": true,
+        "resizable": true,
+        "focus": true,
+        "performanceProfile": "low-memory"
+      },
+      "shortcut": {
+        "allow": false
+      }
+    },
+    {
+      "id": "long-frame",
+      "kind": "window",
+      "entry": "long-frame.html",
+      "title": "长截图选区框",
+      "windowMode": {
+        "mode": "custom",
+        "entry": "long-frame.html",
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": false,
+        "reusable": false,
+        "performanceProfile": "low-memory"
+      },
+      "shortcut": {
+        "allow": false
+      }
+    },
+    {
+      "id": "long-hud",
+      "kind": "window",
+      "entry": "long-hud.html",
+      "title": "长截图控制条",
+      "windowMode": {
+        "mode": "custom",
+        "entry": "long-hud.html",
+        "width": 620,
+        "height": 46,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": true,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "focus": false,
+        "hideOnBlur": false,
+        "reusable": false,
+        "performanceProfile": "balanced"
+      },
+      "shortcut": {
+        "allow": false
+      }
+    }
+  ],
+  "features": [
+    {
+      "code": "capture",
+      "explain": "截图",
+      "cmds": [
+        "截图",
+        "截屏",
+        "screenshot",
+        "jt",
+        "pixpin",
+        "抓图"
+      ]
+    },
+    {
+      "code": "settings",
+      "explain": "截图设置",
+      "cmds": [
+        "截图设置",
+        "screenshot settings"
+      ]
+    }
+  ],
+  "permissions": [
+    "screen.capture",
+    "window.create",
+    "window.overlay",
+    "clipboard.read",
+    "clipboard.write",
+    "clipboard.readImage",
+    "clipboard.writeImage",
+    "ocr.read",
+    "input.simulate",
+    "dialog.saveFile",
+    "fs.read",
+    "fs.write",
+    "storage.read",
+    "storage.write",
+    "shortcuts.manage",
+    "notification.send",
+    "tray.menu",
+    "theme.get"
+  ],
+  "screenshots": [
+    "previews/preview-1-capture.webp",
+    "previews/preview-2-pin-ocr.webp",
+    "previews/preview-3-long-gif.webp"
+  ],
+  "highlights": [
+    "智能窗口与 UIA 控件自动吸附 + 11×11 像素放大镜与 HEX/RGB/HSL 取色",
+    "Rust WASM 高速像素核心：马赛克/高斯模糊、90° 旋转镜像、长截图羽化拼接与 GIF89a 编码",
+    "多达 16 个无边框置顶贴图窗：滚轮缩放、Ctrl+滚轮无损调透明度、穿透模式与贴图内 OCR 划词",
+    "一键复制位图、免授权复制为文件（可直接粘贴进微信/IM/资源管理器）、快速保存与快捷键绑定"
+  ],
+  "detailDescription": "「截图」是为 Lukit v0.2.28+ 打造的专业级截图与贴图插件，功能全面对标 PixPin。底层核心算法采用 Rust 编译为 32KB 极简 WebAssembly 模块，配合 Lukit 零拷贝截屏帧通道与系统离线 OCR 引擎，在极低内存占用下提供丝滑的桌面截图、标注、贴图、长截图与 GIF 录屏体验。"
+}
