@@ -627,7 +627,8 @@ body.page-long-hud {
 
 .overlay-toast {
   position: fixed;
-  transform: translateX(-50%);
+  transform-origin: center top;
+  transform: translateX(-50%) scale(var(--ui-scale, 1));
   padding: 5px 12px;
   border-radius: 999px;
   background: rgba(15, 18, 24, 0.92);
@@ -896,9 +897,11 @@ body.page-settings {
   position: fixed;
   left: 0;
   top: 0;
-  border: 2px solid #00a8ff;
+  border: none;
+  --ui-scale: 1;
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.46),
+    0 0 0 calc(2px * var(--ui-scale, 1)) #00a8ff,
+    0 0 0 calc(3px * var(--ui-scale, 1)) rgba(0, 0, 0, 0.46),
     0 0 0 99999px rgba(0, 0, 0, 0.40);
   pointer-events: none;
   z-index: 4;
@@ -913,33 +916,48 @@ body.page-settings {
 }
 
 .selection-frame.is-hover {
-  border: 2px solid #00b8ff;
+  border: none;
   box-shadow:
-    0 0 0 1px rgba(0, 0, 0, 0.42),
-    0 0 14px rgba(0, 184, 255, 0.28),
+    0 0 0 calc(2px * var(--ui-scale, 1)) #00b8ff,
+    0 0 0 calc(3px * var(--ui-scale, 1)) rgba(0, 0, 0, 0.42),
+    0 0 calc(14px * var(--ui-scale, 1)) rgba(0, 184, 255, 0.28),
     0 0 0 99999px rgba(0, 0, 0, 0.38);
 }
 
 .selection-frame.is-live {
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
-  border: 2px solid #00a8ff;
+  border: none;
+  box-shadow:
+    0 0 0 calc(2px * var(--ui-scale, 1)) #00a8ff,
+    0 0 0 calc(3px * var(--ui-scale, 1)) rgba(0, 0, 0, 0.45);
 }
 
 .selection-frame.is-live-gif {
-  box-shadow: 0 0 0 1px rgba(0, 0, 0, 0.45);
-  border: 2px dashed #ef4444;
+  border: none;
+  outline: calc(2px * var(--ui-scale, 1)) dashed #ef4444;
+  outline-offset: 0px;
+  box-shadow: 0 0 0 calc(3px * var(--ui-scale, 1)) rgba(0, 0, 0, 0.45);
 }
 
 .selection-handle {
   position: absolute;
-  width: 8px;
-  height: 8px;
+  width: calc(8px * var(--ui-scale, 1));
+  height: calc(8px * var(--ui-scale, 1));
   border-radius: 50%;
   background: #ffffff;
-  border: 2px solid #00a8ff;
+  border: calc(2px * var(--ui-scale, 1)) solid #00a8ff;
   box-shadow: 0 1px 4px rgba(0, 0, 0, 0.48);
   pointer-events: none;
   transform: translate(-50%, -50%);
+}
+
+/* Per-monitor mixed-DPI scale compensation origins */
+.overlay-size-badge,
+.magnifier-box,
+.floating-toolbar,
+.sub-toolbar,
+.ocr-drawer,
+.overlay-tooltip {
+  transform-origin: 0 0;
 }
 
 /* Custom Multi-Monitor Safe Tooltip (replaces broken native WebView2 title tooltips) */

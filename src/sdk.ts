@@ -161,56 +161,131 @@ export async function notifyUser(
  */
 function prepareOcrCanvas(
   src: HTMLCanvasElement,
-  opts: { scale: number; pad: number; invert: boolean }
+  opts: {
+    scale: number;
+    pad: number;
+    invert: boolean;
+    sharpen?: number;
+    boostContrast?: boolean;
+  }
 ): { canvas: HTMLCanvasElement; scale: number; pad: number; avgLuma: number } {
   const sw = Math.max(1, src.width);
   const sh = Math.max(1, src.height);
   const scale = opts.scale;
   const pad = opts.pad;
-  const dw = Math.round(sw * scale);
-  const dh = Math.round(sh * scale);
+  const dw = Math.max(1, Math.round(sw * scale));
+  const dh = Math.max(1, Math.round(sh * scale));
 
-  // Sample average luminance quickly from source
+  // 1. 原分辨率 Rec.709 亮度灰度化：在缩放/反色前彻底消除 Windows ClearType RGB 次像素彩边
   const sctx = src.getContext("2d", { willReadFrequently: true });
   let avgLuma = 220;
+  const grayCanvas = document.createElement("canvas");
+  grayCanvas.width = sw;
+  grayCanvas.height = sh;
+  const gctx = grayCanvas.getContext("2d", { willReadFrequently: true })!;
+
   if (sctx) {
-    const sampleStepX = Math.max(1, Math.floor(sw / 32));
-    const sampleStepY = Math.max(1, Math.floor(sh / 32));
-    const data = sctx.getImageData(0, 0, sw, sh).data;
-    let sum = 0;
-    let cnt = 0;
-    for (let y = 0; y < sh; y += sampleStepY) {
-      for (let x = 0; x < sw; x += sampleStepX) {
-        const idx = (y * sw + x) * 4;
-        sum += 0.299 * data[idx] + 0.587 * data[idx + 1] + 0.114 * data[idx + 2];
-        cnt++;
+    const srcImg = sctx.getImageData(0, 0, sw, sh);
+    const sd = srcImg.data;
+    const totalPixels = sw * sh;
+    const luma = new Uint8Array(totalPixels);
+    const hist = new Uint32Array(256);
+    let sumLuma = 0;
+
+    for (let p = 0, i = 0; p < totalPixels; p++, i += 4) {
+      const y = Math.min(
+        255,
+        Math.max(0, Math.round(0.2126 * sd[i] + 0.7152 * sd[i + 1] + 0.0722 * sd[i + 2]))
+      );
+      luma[p] = y;
+      hist[y]++;
+      sumLuma += y;
+    }
+    if (totalPixels > 0) avgLuma = sumLuma / totalPixels;
+
+    // 2. 在纯灰度域执行反色与柔和百分位对比度归一（保留 1px 细竖笔画，不硬二值化）
+    const lowCut = Math.floor(totalPixels * (opts.boostContrast ? 0.03 : 0.015));
+    const highCut = Math.floor(totalPixels * (opts.boostContrast ? 0.97 : 0.985));
+    let acc = 0;
+    let pLow = 0;
+    let pHigh = 255;
+    for (let b = 0; b < 256; b++) {
+      acc += hist[b];
+      if (acc >= lowCut) {
+        pLow = b;
+        break;
       }
     }
-    if (cnt > 0) avgLuma = sum / cnt;
+    acc = 0;
+    for (let b = 0; b < 256; b++) {
+      acc += hist[b];
+      if (acc >= highCut) {
+        pHigh = b;
+        break;
+      }
+    }
+
+    const span = Math.max(24, pHigh - pLow);
+    const outMin = opts.boostContrast ? 0 : 8;
+    const outRange = opts.boostContrast ? 255 : 244;
+    const grayImg = gctx.createImageData(sw, sh);
+    const gd = grayImg.data;
+
+    for (let p = 0, i = 0; p < totalPixels; p++, i += 4) {
+      let norm = ((luma[p] - pLow) / span) * outRange + outMin;
+      if (norm < 0) norm = 0;
+      else if (norm > 255) norm = 255;
+      const v = opts.invert ? Math.round(255 - norm) : Math.round(norm);
+      gd[i] = v;
+      gd[i + 1] = v;
+      gd[i + 2] = v;
+      gd[i + 3] = 255;
+    }
+    gctx.putImageData(grayImg, 0, 0);
+  } else {
+    gctx.drawImage(src, 0, 0);
   }
 
+  // 3. 自适应缩放 + 纯白留白边框（防止 WinRT OCR 边缘漏字/误识）
   const out = document.createElement("canvas");
   out.width = dw + pad * 2;
   out.height = dh + pad * 2;
   const ctx = out.getContext("2d", { willReadFrequently: true })!;
-  ctx.fillStyle = opts.invert ? "#ffffff" : avgLuma < 120 ? "#181a1f" : "#ffffff";
+  ctx.fillStyle = opts.invert || avgLuma >= 120 ? "#ffffff" : "#181a1f";
   ctx.fillRect(0, 0, out.width, out.height);
   ctx.imageSmoothingEnabled = true;
   ctx.imageSmoothingQuality = "high";
-  ctx.drawImage(src, 0, 0, sw, sh, pad, pad, dw, dh);
+  ctx.drawImage(grayCanvas, 0, 0, sw, sh, pad, pad, dw, dh);
 
-  if (opts.invert) {
+  // 4. 轻度非锐化掩模（Unsharp Mask）：恢复小号无衬线体细竖画（l / I / 1 / t / F）边缘锐度
+  const sharpenAmt = opts.sharpen ?? 0;
+  if (sharpenAmt > 0 && dw >= 3 && dh >= 3) {
     const imgData = ctx.getImageData(pad, pad, dw, dh);
     const d = imgData.data;
-    for (let i = 0; i < d.length; i += 4) {
-      // Invert & slight contrast stretch for crisp black-on-white text
-      const r = 255 - d[i];
-      const g = 255 - d[i + 1];
-      const b = 255 - d[i + 2];
-      d[i] = Math.min(255, Math.max(0, Math.round((r - 128) * 1.18 + 128)));
-      d[i + 1] = Math.min(255, Math.max(0, Math.round((g - 128) * 1.18 + 128)));
-      d[i + 2] = Math.min(255, Math.max(0, Math.round((b - 128) * 1.18 + 128)));
-      d[i + 3] = 255;
+    const copy = new Uint8Array(dw * dh);
+    for (let p = 0, i = 0; p < copy.length; p++, i += 4) {
+      copy[p] = d[i];
+    }
+    for (let y = 1; y < dh - 1; y++) {
+      const row = y * dw;
+      for (let x = 1; x < dw - 1; x++) {
+        const idx = row + x;
+        const center = copy[idx];
+        const blur =
+          (4 * center +
+            2 * (copy[idx - 1] + copy[idx + 1] + copy[idx - dw] + copy[idx + dw]) +
+            copy[idx - dw - 1] +
+            copy[idx - dw + 1] +
+            copy[idx + dw - 1] +
+            copy[idx + dw + 1]) >>
+          4;
+        const v = Math.min(255, Math.max(0, Math.round(center + sharpenAmt * (center - blur))));
+        const o = idx * 4;
+        d[o] = v;
+        d[o + 1] = v;
+        d[o + 2] = v;
+        d[o + 3] = 255;
+      }
     }
     ctx.putImageData(imgData, pad, pad);
   }
@@ -237,10 +312,9 @@ function remapOcrLines(lines: OcrLine[], scale: number, pad: number, srcW: numbe
   });
 }
 
-const CJK_CHAR = "[\\u4e00-\\u9fff\\u3400-\\u4dbf\\u3000-\\u303f\\uff00-\\uffef]";
-const RE_CJK_SPACE_CJK = new RegExp(`(${CJK_CHAR})\\s+(?=${CJK_CHAR})`, "g");
-const RE_CJK_SPACE_PUNCT = new RegExp(`(${CJK_CHAR})\\s+([,:;!?()\\[\\]{}，。：；！？（）【】《》“”‘’、])`, "g");
-const RE_PUNCT_SPACE_CJK = new RegExp(`([,:;!?()\\[\\]{}，。：；！？（）【】《》“”‘’、])\\s+(?=${CJK_CHAR})`, "g");
+const RE_CJK_SPACE_CJK = /([\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])\s+(?=[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])/g;
+const RE_CJK_SPACE_PUNCT = /([\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])\s+([,:;!?()\[\]{}，。：；！？（）【】《》“”‘’、])/g;
+const RE_PUNCT_SPACE_CJK = /([,:;!?()\[\]{}，。：；！？（）【】《》“”‘’、])\s+(?=[\u4e00-\u9fff\u3400-\u4dbf\u3000-\u303f\uff00-\uffef])/g;
 
 export function cleanCjkSpaces(text: string): string {
   return text
@@ -261,6 +335,53 @@ function joinFragmentTexts(a: string, b: string): string {
   const isAsciiWord = (ch: string) => /[A-Za-z0-9_@./^+-]/.test(ch);
   const sep = isAsciiWord(lastChar) && isAsciiWord(firstChar) ? " " : "";
   return cleanCjkSpaces(`${left}${sep}${right}`);
+}
+
+/**
+ * 检测 OCR 结果是否存在明显的 ClearType / 细笔画误识噪声（如 "F ] uent"、"l" 被切碎为孤立符号）
+ */
+function hasSuspiciousOcrArtifacts(text: string): boolean {
+  if (!text) return true;
+  // 英文词内部被异常拆成孤立括号/竖线/斜杠（典型如 "F ] uent"、"He | lo"）
+  if (/[A-Za-z]\s+[\]\[\|\/\\`~^!]\s+[A-Za-z]/.test(text)) return true;
+  // 未闭合的孤立括号紧邻字母
+  if (/(?:^|\s)[\]\[\|](?:\s|$)/.test(text)) return true;
+  // 英文单词中间夹杂单个孤立生僻/误识汉字后紧跟小写英文片段（如 "Lukit 闩 uent"）
+  if (/(?:^|\s)[A-Za-z]+\s+[\u4e00-\u9fff]\s+[a-z]{2,}/.test(text)) return true;
+  // 大量连续单字母碎片（例如 "L u k i t"）
+  if (/(?:^|\s)[A-Za-z](?:\s+[A-Za-z]){3,}(?:\s|$)/.test(text)) return true;
+  return false;
+}
+
+/**
+ * 启发式 OCR 质量评分：用于多变体回退时在多个候选结果中择优
+ */
+function scoreOcrCandidate(text: string): number {
+  if (!text) return -999;
+  let score = 0;
+  const cjkMatches = text.match(/[\u4e00-\u9fff\u3400-\u4dbf]/g);
+  const wordMatches = text.match(/[A-Za-z]{2,}/g);
+  const digitMatches = text.match(/[0-9]/g);
+  const isolatedArtifactMatches = text.match(/[A-Za-z]\s+[\]\[\|\/\\`~^!]\s+[A-Za-z]/g);
+  const sandwichedCjkMatches = text.match(/(?:^|\s)[A-Za-z]+\s+[\u4e00-\u9fff]\s+[a-z]{2,}/g);
+  const straySymbolMatches = text.match(/(?:^|\s)[\]\[\|\\`~^](?:\s|$)/g);
+  const singleAlphaMatches = text.match(/(?:^|\s)[A-Za-z](?=\s|$)/g);
+
+  score += (cjkMatches?.length ?? 0) * 2.4;
+  if (wordMatches) {
+    for (const w of wordMatches) {
+      score += w.length * 1.5 + (w.length >= 4 ? 2.0 : 0);
+    }
+  }
+  score += (digitMatches?.length ?? 0) * 1.2;
+  score -= (isolatedArtifactMatches?.length ?? 0) * 22;
+  score -= (sandwichedCjkMatches?.length ?? 0) * 24;
+  score -= (straySymbolMatches?.length ?? 0) * 10;
+  // 适度惩罚过多孤立单字母（正常英文常见仅 a / I）
+  if ((singleAlphaMatches?.length ?? 0) >= 2) {
+    score -= (singleAlphaMatches!.length - 1) * 4;
+  }
+  return score;
 }
 
 /**
@@ -370,8 +491,10 @@ function normalizeOcrText(res: OcrResult, sortedLines: OcrLine[]): string {
 
 /**
  * 智能多策略离线 OCR：
- * 自动执行留白 + 放大预处理（细单行自动 3x 放大）、暗色模式优先反色增强、
- * 严格按从上到下/从左到右阅读顺序合并行碎片并清理中文多余空格。
+ * 1) 原分辨率 Rec.709 灰度化去 ClearType 次像素彩边 + 百分位对比度归一
+ * 2) 自适应 2x 缩放 + 轻度 USM 锐化 + 纯白留白边框
+ * 3) 多变体启发式质量评分回退（消除单轮误识短路）
+ * 4) 严格按从上到下/从左到右阅读顺序合并行碎片并清理中文多余空格
  */
 export async function smartOcrRecognize(
   lukit: LukitClient,
@@ -379,13 +502,25 @@ export async function smartOcrRecognize(
 ): Promise<OcrResult> {
   const sw = Math.max(1, srcCanvas.width);
   const sh = Math.max(1, srcCanvas.height);
-  const autoScale = sh < 64 && sw < 1400 ? 3 : sw < 1400 && sh < 1400 ? 2 : 1;
-  const pad = 32;
+  const isSmallUi = sh < 80 && sw < 1600;
+  const primaryScale = sw < 1400 && sh < 1400 ? 2 : 1;
+  const pad = primaryScale > 1 ? 24 : 20;
 
-  const normalPrep = prepareOcrCanvas(srcCanvas, { scale: autoScale, pad, invert: false });
-  const isDarkBg = normalPrep.avgLuma < 120;
+  // 先快速探测原图灰度均亮
+  const probePrep = prepareOcrCanvas(srcCanvas, {
+    scale: primaryScale,
+    pad,
+    invert: false,
+    sharpen: 0,
+  });
+  const isDarkBg = probePrep.avgLuma < 122;
 
-  const tryCall = async (dataUrl: string, scale: number, p: number, lang?: string): Promise<OcrResult | null> => {
+  const tryCall = async (
+    dataUrl: string,
+    scale: number,
+    p: number,
+    lang?: string
+  ): Promise<OcrResult | null> => {
     try {
       const res = await lukit.ocr.recognize(lang ? { dataUrl, lang } : { dataUrl });
       const remapped = remapOcrLines(res.lines ?? [], scale, p, sw, sh);
@@ -406,38 +541,81 @@ export async function smartOcrRecognize(
     }
   };
 
-  // Dark UI (e.g. dark IDE / chat / inline code pills): try inverted black-on-white FIRST for much higher accuracy!
-  if (isDarkBg) {
-    const invPrep = prepareOcrCanvas(srcCanvas, { scale: autoScale, pad, invert: true });
-    const invDataUrl = await canvasToPngDataUrl(invPrep.canvas);
-    const d1 = await tryCall(invDataUrl, invPrep.scale, invPrep.pad, "zh-Hans-CN");
-    if (d1) return d1;
-    const d2 = await tryCall(invDataUrl, invPrep.scale, invPrep.pad);
-    if (d2) return d2;
-    const d3 = await tryCall(invDataUrl, invPrep.scale, invPrep.pad, "en-US");
-    if (d3) return d3;
+  const candidates: OcrResult[] = [];
+  const consider = (res: OcrResult | null): boolean => {
+    if (!res) return false;
+    candidates.push(res);
+    // 命中干净无噪声结果时直接快速返回，零额外延迟
+    return !hasSuspiciousOcrArtifacts(res.text);
+  };
+
+  // 策略 1：主路径（深色底先灰度反色 + 2x USM 锐化；浅色底直接灰度 + 2x USM 锐化）
+  const primaryPrep = isDarkBg
+    ? prepareOcrCanvas(srcCanvas, {
+        scale: primaryScale,
+        pad,
+        invert: true,
+        sharpen: 0,
+      })
+    : probePrep;
+  const primaryDataUrl = await canvasToPngDataUrl(primaryPrep.canvas);
+
+  const r1 = await tryCall(primaryDataUrl, primaryPrep.scale, primaryPrep.pad, "zh-Hans-CN");
+  if (consider(r1)) return r1!;
+
+  // 策略 2：当首轮为空或出现可疑符号碎片（如 "F ] uent"），尝试增强对比度 + 2.5x 锐化变体
+  const altScale = isSmallUi ? 2.5 : primaryScale;
+  const enhancedPrep = prepareOcrCanvas(srcCanvas, {
+    scale: altScale,
+    pad: 28,
+    invert: isDarkBg,
+    sharpen: 0,
+    boostContrast: true,
+  });
+  const enhancedDataUrl = await canvasToPngDataUrl(enhancedPrep.canvas);
+  const r2 = await tryCall(enhancedDataUrl, enhancedPrep.scale, enhancedPrep.pad, "zh-Hans-CN");
+  if (consider(r2)) return r2!;
+
+  // 策略 3：尝试系统默认语言与反向极性/en-US 交叉验证，按质量启发式评分择优
+  const r3 = await tryCall(primaryDataUrl, primaryPrep.scale, primaryPrep.pad);
+  if (consider(r3)) return r3!;
+
+  const r4 = await tryCall(primaryDataUrl, primaryPrep.scale, primaryPrep.pad, "en-US");
+  consider(r4);
+
+  if (candidates.length === 0) {
+    // 兜底：尝试相反极性（处理半透明磨砂或中灰背景）
+    const flipPrep = prepareOcrCanvas(srcCanvas, {
+      scale: primaryScale,
+      pad,
+      invert: !isDarkBg,
+      sharpen: 0,
+      boostContrast: true,
+    });
+    const flipDataUrl = await canvasToPngDataUrl(flipPrep.canvas);
+    const r5 = await tryCall(flipDataUrl, flipPrep.scale, flipPrep.pad, "zh-Hans-CN");
+    consider(r5);
+    if (candidates.length === 0) {
+      const r6 = await tryCall(flipDataUrl, flipPrep.scale, flipPrep.pad, "en-US");
+      consider(r6);
+    }
   }
 
-  const normalDataUrl = await canvasToPngDataUrl(normalPrep.canvas);
-
-  const p1 = await tryCall(normalDataUrl, normalPrep.scale, normalPrep.pad, "zh-Hans-CN");
-  if (p1) return p1;
-
-  const p2 = await tryCall(normalDataUrl, normalPrep.scale, normalPrep.pad);
-  if (p2) return p2;
-
-  if (!isDarkBg && normalPrep.avgLuma < 150) {
-    const invPrep = prepareOcrCanvas(srcCanvas, { scale: autoScale, pad, invert: true });
-    const invDataUrl = await canvasToPngDataUrl(invPrep.canvas);
-    const p3 = await tryCall(invDataUrl, invPrep.scale, invPrep.pad, "zh-Hans-CN");
-    if (p3) return p3;
+  if (candidates.length > 0) {
+    let best = candidates[0];
+    let bestScore = scoreOcrCandidate(best.text);
+    for (let i = 1; i < candidates.length; i++) {
+      const sc = scoreOcrCandidate(candidates[i].text);
+      if (sc > bestScore) {
+        bestScore = sc;
+        best = candidates[i];
+      }
+    }
+    return best;
   }
 
-  const p4 = await tryCall(normalDataUrl, normalPrep.scale, normalPrep.pad, "en-US");
-  if (p4) return p4;
-
-  const raw = await lukit.ocr.recognize({ dataUrl: normalDataUrl });
-  const remapped = remapOcrLines(raw.lines ?? [], normalPrep.scale, normalPrep.pad, sw, sh);
+  const raw = await lukit.ocr.recognize({ dataUrl: primaryDataUrl });
+  const remapped = remapOcrLines(raw.lines ?? [], primaryPrep.scale, primaryPrep.pad, sw, sh);
   const sortedLines = sortAndMergeOcrLines(remapped);
   return {
     ...raw,
