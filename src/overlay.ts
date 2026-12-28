@@ -4,7 +4,6 @@ import {
   getSelfLabel as getWindowSelfLabel,
   syncTheme,
   loadSettings,
-  notifyUser,
   type CaptureSessionPayload,
   type ColorFormat,
   type PluginSettings,
@@ -29,6 +28,7 @@ import {
   type ToolKind,
 } from "./overlay/types";
 import {
+  clampRectToBounds,
   computeMonitorUiScaleAt,
   findMonitorForPoint,
   findMonitorForRect,
@@ -124,8 +124,17 @@ let annoDragChanged = false;
 
 // Persistent DOM elements (created ONCE, zero innerHTML thrash)
 let scrimFullEl: HTMLDivElement;
+let scrimTopEl: HTMLDivElement;
+let scrimBottomEl: HTMLDivElement;
+let scrimLeftEl: HTMLDivElement;
+let scrimRightEl: HTMLDivElement;
 let selectionFrameEl: HTMLDivElement;
 let selectionHandlesEl: HTMLDivElement[] = [];
+let lastHandlesVisible: boolean | null = null;
+let lastFrameKey = "";
+let lastAnnoDirtyRect: Rect | null = null;
+let subSizeSliderEl: HTMLInputElement | null = null;
+let subSizeNumEl: HTMLInputElement | null = null;
 let selectionFrameWasHidden = true;
 let tooltipEl: HTMLDivElement;
 let sizeBadgeEl: HTMLDivElement;
@@ -473,74 +482,125 @@ async function deleteSelectedAnnotation(): Promise<void> {
   scheduleFrame({ canvas: true, toolbar: true });
 }
 
+function setScrimEdgesVisible(visible: boolean): void {
+  if (!scrimTopEl) return;
+  scrimTopEl.classList.toggle("hidden", !visible);
+  scrimBottomEl.classList.toggle("hidden", !visible);
+  scrimLeftEl.classList.toggle("hidden", !visible);
+  scrimRightEl.classList.toggle("hidden", !visible);
+}
+
 function updateSelectionFrameDOM(): void {
   if (!selectionFrameEl || !scrimFullEl) return;
 
-  bgCanvas.style.visibility = "visible";
-  selectionFrameEl.classList.remove("is-live", "is-live-gif");
+  if (bgCanvas.style.visibility !== "visible") {
+    bgCanvas.style.visibility = "visible";
+  }
 
   const activeRect = selection ?? snap.getHoverSnapRect();
   if (activeRect && activeRect.w > 1 && activeRect.h > 1) {
-    selectionFrameEl.style.setProperty("--ui-scale", String(getMonitorUiScaleForRect(activeRect)));
-    scrimFullEl.classList.add("hidden");
-    const isHoverPreview = !selection && phase === "idle";
-    const wasHidden = selectionFrameWasHidden || selectionFrameEl.classList.contains("hidden");
+    const rx = Math.round(activeRect.x);
+    const ry = Math.round(activeRect.y);
+    const rw = Math.max(1, Math.round(activeRect.w));
+    const rh = Math.max(1, Math.round(activeRect.h));
+    const uiScale = getMonitorUiScaleForRect(activeRect);
+    const isHover = !selection;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const frameKey = `${rx},${ry},${rw},${rh},${uiScale},${isHover ? 1 : 0},${vw},${vh}`;
 
-    if (wasHidden) {
-      // Snap instantaneously on first appearance so the frame never flies in from (0, 0)
-      selectionFrameEl.classList.remove("is-smooth");
-      selectionFrameEl.classList.remove("hidden");
-      selectionFrameEl.classList.toggle("is-hover", !selection);
-      selectionFrameEl.style.transform = `translate3d(${Math.round(activeRect.x)}px, ${Math.round(activeRect.y)}px, 0)`;
-      selectionFrameEl.style.width = `${Math.max(1, Math.round(activeRect.w))}px`;
-      selectionFrameEl.style.height = `${Math.max(1, Math.round(activeRect.h))}px`;
-      void selectionFrameEl.offsetWidth;
+    if (selectionFrameWasHidden || frameKey !== lastFrameKey) {
+      lastFrameKey = frameKey;
+      scrimFullEl.classList.add("hidden");
+      setScrimEdgesVisible(true);
+
+      const x1 = Math.max(0, Math.min(vw, rx));
+      const y1 = Math.max(0, Math.min(vh, ry));
+      const x2 = Math.max(x1, Math.min(vw, rx + rw));
+      const y2 = Math.max(y1, Math.min(vh, ry + rh));
+      const midH = Math.max(0, y2 - y1);
+
+      scrimTopEl.style.transform = `translate3d(0,0,0) scale(${vw},${y1})`;
+      scrimBottomEl.style.transform = `translate3d(0,${y2}px,0) scale(${vw},${Math.max(0, vh - y2)})`;
+      scrimLeftEl.style.transform = `translate3d(0,${y1}px,0) scale(${x1},${midH})`;
+      scrimRightEl.style.transform = `translate3d(${x2}px,${y1}px,0) scale(${Math.max(0, vw - x2)},${midH})`;
+
+      selectionFrameEl.style.setProperty("--ui-scale", String(uiScale));
+      selectionFrameEl.classList.remove("hidden", "is-live", "is-live-gif");
+      selectionFrameEl.classList.toggle("is-hover", isHover);
+      selectionFrameEl.style.transform = `translate3d(${rx}px,${ry}px,0)`;
+      selectionFrameEl.style.width = `${rw}px`;
+      selectionFrameEl.style.height = `${rh}px`;
       selectionFrameWasHidden = false;
-      if (isHoverPreview) {
-        selectionFrameEl.classList.add("is-smooth");
-      }
-    } else {
-      // Smooth PixPin-style glide during hover-snap / Tab / wheel hierarchy switching; 0ms instant during drag/resize/move
-      selectionFrameEl.classList.toggle("is-smooth", isHoverPreview);
-      selectionFrameEl.classList.toggle("is-hover", !selection);
-      selectionFrameEl.style.transform = `translate3d(${Math.round(activeRect.x)}px, ${Math.round(activeRect.y)}px, 0)`;
-      selectionFrameEl.style.width = `${Math.max(1, Math.round(activeRect.w))}px`;
-      selectionFrameEl.style.height = `${Math.max(1, Math.round(activeRect.h))}px`;
     }
 
     const showHandles = Boolean(selection);
-    for (const h of selectionHandlesEl) {
-      h.classList.toggle("hidden", !showHandles);
+    if (lastHandlesVisible !== showHandles) {
+      lastHandlesVisible = showHandles;
+      for (const h of selectionHandlesEl) {
+        h.classList.toggle("hidden", !showHandles);
+      }
     }
 
     ocrUi.syncLayerToSelection(selection);
   } else {
-    selectionFrameEl.classList.remove("is-smooth");
-    selectionFrameEl.classList.add("hidden");
-    selectionFrameWasHidden = true;
+    if (!selectionFrameWasHidden) {
+      selectionFrameEl.classList.add("hidden");
+      selectionFrameWasHidden = true;
+      lastFrameKey = "";
+    }
+    setScrimEdgesVisible(false);
     scrimFullEl.classList.remove("hidden");
     ocrUi.syncLayerToSelection(null);
   }
 }
 
-// Lightweight annotation-only canvas render (0px touched during hover/selecting/moving/resizing!)
+function ensureAnnotationCanvasSized(): void {
+  if (!session || !screenCanvas) return;
+  if (screenCanvas.width !== session.width || screenCanvas.height !== session.height) {
+    screenCanvas.width = session.width;
+    screenCanvas.height = session.height;
+    lastAnnoDirtyRect = null;
+  }
+}
+
+function clearAnnotationDirtyRect(): void {
+  if (!annoCanvasHasPixels) return;
+  if (lastAnnoDirtyRect) {
+    const pad = 32;
+    const cx = Math.max(0, lastAnnoDirtyRect.x - pad);
+    const cy = Math.max(0, lastAnnoDirtyRect.y - pad);
+    const cw = Math.min(screenCanvas.width - cx, lastAnnoDirtyRect.w + pad * 2);
+    const ch = Math.min(screenCanvas.height - cy, lastAnnoDirtyRect.h + pad * 2);
+    if (cw > 0 && ch > 0) {
+      screenCtx.clearRect(cx, cy, cw, ch);
+    }
+  } else {
+    screenCtx.clearRect(0, 0, screenCanvas.width, screenCanvas.height);
+  }
+}
+
+// Lightweight annotation-only canvas render (lazy GPU allocation + local dirty-rect clear!)
 function renderCanvas(): void {
   const hasAnnos = annotations.length > 0 || draftAnno !== null;
   if (!hasAnnos) {
     if (annoCanvasHasPixels) {
-      screenCtx.clearRect(0, 0, screenCanvas.width, screenCanvas.height);
+      clearAnnotationDirtyRect();
+      lastAnnoDirtyRect = null;
       annoCanvasHasPixels = false;
     }
     return;
   }
 
+  ensureAnnotationCanvasSized();
   const sx = scaleX();
   const sy = scaleY();
-  screenCtx.clearRect(0, 0, screenCanvas.width, screenCanvas.height);
+  clearAnnotationDirtyRect();
   annoCanvasHasPixels = true;
 
   if (selection && selection.w > 1 && selection.h > 1) {
     const pr = rectCssToPhys(selection);
+    lastAnnoDirtyRect = pr;
     screenCtx.save();
     screenCtx.beginPath();
     screenCtx.rect(pr.x, pr.y, pr.w, pr.h);
@@ -564,6 +624,8 @@ function renderCanvas(): void {
       }
     }
     screenCtx.restore();
+  } else {
+    lastAnnoDirtyRect = null;
   }
 }
 
@@ -599,10 +661,21 @@ function bindTooltip(el: HTMLElement, text: string): void {
 function buildPersistentUI(): void {
   uiRoot.innerHTML = "";
 
-  // 0. GPU-Composited Scrim & Crisp 1px Selection Frame (8 handles)
+  // 0. Pure GPU-Composited 4-Panel Scrim & Crisp Selection Frame (8 handles)
   scrimFullEl = document.createElement("div");
   scrimFullEl.className = "selection-scrim-full";
   uiRoot.appendChild(scrimFullEl);
+
+  const makeScrimEdge = () => {
+    const el = document.createElement("div");
+    el.className = "selection-scrim-edge hidden";
+    uiRoot.appendChild(el);
+    return el;
+  };
+  scrimTopEl = makeScrimEdge();
+  scrimBottomEl = makeScrimEdge();
+  scrimLeftEl = makeScrimEdge();
+  scrimRightEl = makeScrimEdge();
 
   selectionFrameEl = document.createElement("div");
   selectionFrameEl.className = "selection-frame hidden";
@@ -759,8 +832,16 @@ function applySizeValue(kind: ToolKind, val: number, selAnno: Annotation | null)
   }
 }
 
+function syncSubToolbarSizeValue(val: number): void {
+  const s = String(val);
+  if (subSizeSliderEl && subSizeSliderEl.value !== s) subSizeSliderEl.value = s;
+  if (subSizeNumEl && subSizeNumEl.value !== s) subSizeNumEl.value = s;
+}
+
 function rebuildSubToolbarContent(): void {
   cachedSubW = 0;
+  subSizeSliderEl = null;
+  subSizeNumEl = null;
   subToolbarEl.innerHTML = "";
   const selAnno = getSelectedAnnotation();
   const effectiveKind: ToolKind = selAnno ? selAnno.kind : activeTool;
@@ -846,6 +927,8 @@ function rebuildSubToolbarContent(): void {
   });
   num.addEventListener("keydown", (e) => e.stopPropagation());
 
+  subSizeSliderEl = slider;
+  subSizeNumEl = num;
   ctrl.appendChild(lbl);
   ctrl.appendChild(slider);
   ctrl.appendChild(num);
@@ -1092,10 +1175,13 @@ function resetInteractiveState(): void {
     screenCanvas.style.cursor = "crosshair";
   }
   if (selectionFrameEl) {
-    selectionFrameEl.classList.remove("is-smooth");
     selectionFrameEl.classList.add("hidden");
   }
   selectionFrameWasHidden = true;
+  lastFrameKey = "";
+  lastHandlesVisible = null;
+  lastAnnoDirtyRect = null;
+  setScrimEdgesVisible(false);
   if (scrimFullEl) scrimFullEl.classList.add("hidden");
   ocrUi.hideAll();
   if (sizeBadgeEl) sizeBadgeEl.classList.add("hidden");
@@ -1115,9 +1201,12 @@ function clearCanvasBackbuffersImmediate(): void {
     bgCanvas.style.visibility = "hidden";
   }
   if (screenCanvas) {
-    if (screenCtx && screenCanvas.width > 0 && screenCanvas.height > 0) {
-      screenCtx.clearRect(0, 0, screenCanvas.width, screenCanvas.height);
+    if (screenCanvas.width > 1 || screenCanvas.height > 1) {
+      screenCanvas.width = 1;
+      screenCanvas.height = 1;
     }
+    lastAnnoDirtyRect = null;
+    annoCanvasHasPixels = false;
   }
 }
 
@@ -1519,13 +1608,13 @@ function bindEvents(): void {
           target.y1 = ob.cy - sz.h / 2;
           target.x2 = target.x1 + sz.w;
           target.y2 = target.y1 + sz.h;
-          rebuildSubToolbarContent();
+          syncSubToolbarSizeValue(nextFs);
         } else if (target.kind === "step") {
           const ob = annoDragOrigBounds;
           const nextR = Math.max(10, Math.min(40, Math.round(Math.hypot(lp.x - ob.cx, lp.y - ob.cy))));
           target.strokeWidth = nextR;
           activeStepSize = nextR;
-          rebuildSubToolbarContent();
+          syncSubToolbarSizeValue(nextR);
         } else if (target.kind === "pen" || target.kind === "highlighter") {
           const ob = annoDragOrigBounds;
           const sxR = Math.max(0.2, Math.abs(lp.x - ob.cx) / Math.max(8, ob.w / 2));
@@ -1689,7 +1778,6 @@ function bindEvents(): void {
       const str = formatColor(r, g, b);
       void lukit.clipboard.write(str).then(() => {
         showToast(`已复制色值 ${str}`);
-        void notifyUser(lukit, "已复制取色值", str, settings.showNotification);
       });
     } else if (e.key === "Enter" && selection && phase === "selected") {
       void exporter.copySelectionBitmap();
@@ -1785,17 +1873,88 @@ async function activateSession(directParams?: unknown): Promise<void> {
   const seq = ++sessionLoadSeq;
   inFlightSessionId = fastSession?.sessionId ?? "__fallback__";
   clearCanvasBackbuffersImmediate();
-  await lukit.window.setIgnoreCursorEvents(false, getSelfLabel()).catch(() => {});
+  // t=0 全并行起跑：不再串行等待 setIgnoreCursorEvents / syncTheme / 抓屏后再问鼠标和窗口位置
+  void lukit.window.setIgnoreCursorEvents(false, getSelfLabel()).catch(() => {});
+  void syncTheme(lukit).catch(() => {});
+
+  const filterVisibleWindows = (list: DesktopWindowInfo[]): DesktopWindowInfo[] =>
+    list.filter((w) => {
+      const titleLower = (w.title || "").trim().toLowerCase();
+      const procLower = (w.processName || "").trim().toLowerCase();
+      if (IGNORED_WINDOW_TITLES.has(titleLower)) return false;
+      if (IGNORED_PROCESS_NAMES.has(procLower)) return false;
+      return w.bounds.width >= 24 && w.bounds.height >= 24;
+    });
+
+  const prefetch: {
+    cursor: { x: number; y: number } | null;
+    windows: DesktopWindowInfo[] | null;
+    elementBounds: { x: number; y: number; width: number; height: number } | null;
+  } = {
+    cursor: null,
+    windows: null,
+    elementBounds: null,
+  };
+
+  let initialInspectDone = false;
+  const cursorPromise = lukit.screen
+    .getCursor()
+    .then((cur) => {
+      if (seq !== sessionLoadSeq || !cur?.cursor) return null;
+      prefetch.cursor = { x: cur.cursor.x, y: cur.cursor.y };
+      return prefetch.cursor;
+    })
+    .catch(() => null);
+
+  // 光标位置一旦返回（~2ms），立刻单点探测当前悬停控件，与抓屏/帧拉取并行执行
+  const initialInspectPromise: Promise<void> = cursorPromise
+    .then(async (cur) => {
+      if (seq !== sessionLoadSeq || !cur) return;
+      if (settings && !settings.smartSnapElements) return;
+      const res = await lukit.screen
+        .inspectElementAt(cur.x, cur.y, {
+          includeAncestors: true,
+          includeSiblings: false,
+          maxAncestors: 16,
+          maxSiblings: 0,
+          maxDepth: 32,
+          timeBudgetMs: 45,
+        })
+        .catch(() => null);
+      if (seq !== sessionLoadSeq) return;
+      const b = res?.element?.bounds;
+      if (!b || b.width < 8 || b.height < 8) return;
+      prefetch.elementBounds = b;
+      // 若超过首帧短等待窗口后才返回，且仍处于首帧静止态（之前仅粗粒度兜底），允许平滑升级一次
+      if (session && phase === "idle") {
+        const curMon = getMonitorForPoint(cursorPos.x, cursorPos.y);
+        const cssRect = clampRectToBounds(rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
+        if (cssRect && cssRect.w * cssRect.h < curMon.w * curMon.h * 0.92) {
+          snap.setInitialUiaRect(cssRect);
+          snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
+        }
+      }
+    })
+    .finally(() => {
+      initialInspectDone = true;
+    });
+
+  const windowsPromise = lukit.screen
+    .listWindows({ includeMinimized: false })
+    .then((res) => {
+      if (seq !== sessionLoadSeq) return null;
+      prefetch.windows = filterVisibleWindows(res.windows ?? []);
+      return prefetch.windows;
+    })
+    .catch(() => null);
+
+  const settingsPromise = settings ? Promise.resolve(settings) : loadSettings(lukit);
 
   let nextSession: CaptureSessionPayload | null = fastSession;
 
   try {
     if (nextSession) {
-      // 主题与设置并行同步，不阻塞首帧拉取
-      const [, loadedSettings] = await Promise.all([
-        syncTheme(lukit),
-        settings ? Promise.resolve(settings) : loadSettings(lukit),
-      ]);
+      const loadedSettings = await settingsPromise;
       if (seq !== sessionLoadSeq) return;
       settings = loadedSettings;
       colorFmt = settings.colorFormat;
@@ -1808,28 +1967,35 @@ async function activateSession(directParams?: unknown): Promise<void> {
         })
         .catch(() => {});
     } else {
-      // 2. 兼容旧版宿主或快捷键直开 overlay：先尝试读取新鲜的缓存会话，若无则直接原地截屏（绝不自动退出！）
-      const [, loadedSettings, blob] = await Promise.all([
-        syncTheme(lukit),
-        settings ? Promise.resolve(settings) : loadSettings(lukit),
-        lukit.storage.readBlob("active-capture-session").catch(() => ({ exists: false, base64: "" })),
-      ]);
-      if (seq !== sessionLoadSeq) return;
-      settings = loadedSettings;
-      colorFmt = settings.colorFormat;
-
       const hashMode = parseHashMode();
-      // 快捷键直开 overlay（带 #mode=...）时直接原地抓最新全屏帧，不复用旧缓存；仅普通无参回退时尝试读取新鲜缓存
-      if (!hashMode) {
-        nextSession = decodeFreshCachedSession(blob);
-      }
-
-      if (!nextSession) {
-        // 快捷键直开 overlay 场景：自身 excludeFromCapture=true，可直接原地抓取全虚拟桌面帧（零闪现宿主搜索框）
-        nextSession = await captureSelfSession(lukit, hashMode ?? "capture");
+      if (hashMode) {
+        // 快捷键直开 overlay（带 #mode=...）：跳过旧缓存读取，t=0 立刻原地抓屏并与 settings 并行
+        const [loadedSettings, captured] = await Promise.all([
+          settingsPromise,
+          captureSelfSession(lukit, hashMode),
+        ]);
         if (seq !== sessionLoadSeq) {
-          void lukit.screen.releaseFrame({ frameId: nextSession.frameId }).catch(() => {});
+          void lukit.screen.releaseFrame({ frameId: captured.frameId }).catch(() => {});
           return;
+        }
+        settings = loadedSettings;
+        colorFmt = settings.colorFormat;
+        nextSession = captured;
+      } else {
+        const [loadedSettings, blob] = await Promise.all([
+          settingsPromise,
+          lukit.storage.readBlob("active-capture-session").catch(() => ({ exists: false, base64: "" })),
+        ]);
+        if (seq !== sessionLoadSeq) return;
+        settings = loadedSettings;
+        colorFmt = settings.colorFormat;
+        nextSession = decodeFreshCachedSession(blob);
+        if (!nextSession) {
+          nextSession = await captureSelfSession(lukit, "capture");
+          if (seq !== sessionLoadSeq) {
+            void lukit.screen.releaseFrame({ frameId: nextSession.frameId }).catch(() => {});
+            return;
+          }
         }
       }
 
@@ -1865,38 +2031,61 @@ async function activateSession(directParams?: unknown): Promise<void> {
       bgCanvas.width = session.width;
       bgCanvas.height = session.height;
     }
-    if (typeof createImageBitmap === "function") {
-      try {
-        const bmp = await createImageBitmap(origImageData);
-        if (seq !== sessionLoadSeq) {
-          bmp.close();
-          return;
-        }
-        bgCtx.clearRect(0, 0, bgCanvas.width, bgCanvas.height);
-        bgCtx.drawImage(bmp, 0, 0);
-        bmp.close();
-      } catch {
-        bgCtx.putImageData(origImageData, 0, 0);
-      }
-    } else {
-      bgCtx.putImageData(origImageData, 0, 0);
-    }
+    // 直接 putImageData 原子覆盖首帧，省去双屏大图 createImageBitmap 异步纹理往返与临时显存分配
+    bgCtx.putImageData(origImageData, 0, 0);
 
-    if (screenCanvas.width !== session.width || screenCanvas.height !== session.height) {
-      screenCanvas.width = session.width;
-      screenCanvas.height = session.height;
+    // 标注画布按需分配显存：无标注时保持 1×1，省去 30–60MB 无效显存与全屏清屏开销
+    if (screenCanvas.width !== 1 || screenCanvas.height !== 1) {
+      screenCanvas.width = 1;
+      screenCanvas.height = 1;
     }
-
-    // Reveal painted desktop frame atomically with UI
-    bgCanvas.style.visibility = "visible";
-    scrimFullEl.classList.remove("hidden");
 
     // Build per-monitor CSS bounds for multi-monitor clamping
     refreshMonitorRectsCss();
 
-    windowsList = session.windows ?? [];
+    // PixPin 风格一步亮框：若单点 UIA 或窗口列表尚未在抓屏期间返回，最多再等 60ms 短超时兜底
+    const pendingInitialProbes: Promise<unknown>[] = [];
+    if (settings.smartSnapElements && !initialInspectDone && !prefetch.elementBounds) {
+      pendingInitialProbes.push(initialInspectPromise);
+    }
+    if (settings.smartSnapWindows && !prefetch.windows) {
+      pendingInitialProbes.push(windowsPromise);
+    }
+    if (pendingInitialProbes.length > 0) {
+      await Promise.race([
+        Promise.all(pendingInitialProbes),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 60)),
+      ]);
+      if (seq !== sessionLoadSeq) return;
+    }
 
-    // Render first frame immediately without waiting for listWindows() or getCursor()
+    // 消费已就绪的窗口列表、光标坐标与单点控件，首帧直接亮出最终选框（不先画外层再收缩）
+    windowsList =
+      prefetch.windows && prefetch.windows.length > 0
+        ? prefetch.windows
+        : session.windows ?? [];
+    if (prefetch.cursor) {
+      const cssPt = rectPhysToCss(prefetch.cursor.x, prefetch.cursor.y, 1, 1);
+      cursorPos = { x: cssPt.x, y: cssPt.y };
+    }
+    if (prefetch.elementBounds) {
+      const curMon = getMonitorForPoint(cursorPos.x, cursorPos.y);
+      const b = prefetch.elementBounds;
+      const cssRect = clampRectToBounds(rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
+      if (cssRect && cssRect.w * cssRect.h < curMon.w * curMon.h * 0.92) {
+        snap.setInitialUiaRect(cssRect);
+      }
+    }
+
+    // Reveal painted desktop frame atomically with initial snap box
+    bgCanvas.style.visibility = "visible";
+    if (phase === "idle" && (windowsList.length > 0 || prefetch.elementBounds)) {
+      snap.revealInitialSnap(cursorPos.x, cursorPos.y);
+      updateSelectionFrameDOM();
+    } else {
+      scrimFullEl.classList.remove("hidden");
+    }
+
     scheduleFrame({ selection: true, badge: true, mag: true, toolbar: true });
   } catch (err) {
     if (seq === sessionLoadSeq) {
@@ -1909,98 +2098,80 @@ async function activateSession(directParams?: unknown): Promise<void> {
     }
   }
 
-  // Non-blocking background task 1: query initial cursor & snap
-  lukit.screen
-    .getCursor()
-    .then((cur) => {
-      if (seq !== sessionLoadSeq || !cur.cursor) return;
-      const cssPt = rectPhysToCss(cur.cursor.x, cur.cursor.y, 1, 1);
+  // 若 t=0 并行探测尚未返回，在其到达瞬间补刷一次
+  if (!prefetch.cursor) {
+    void cursorPromise.then((cur) => {
+      if (seq !== sessionLoadSeq || !cur) return;
+      const cssPt = rectPhysToCss(cur.x, cur.y, 1, 1);
       cursorPos = { x: cssPt.x, y: cssPt.y };
       if (phase === "idle") {
         snap.updateSmartSnap(cursorPos.x, cursorPos.y);
       }
       scheduleFrame({ selection: true, badge: true, mag: true });
-    })
-    .catch(() => {});
+    });
+  }
+  if (!prefetch.windows) {
+    void windowsPromise.then((wins) => {
+      if (seq !== sessionLoadSeq || !wins || wins.length === 0) return;
+      if (windowsList.length === 0) {
+        windowsList = wins;
+        if (phase === "idle") {
+          snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
+        }
+      }
+    });
+  }
 
-  // Non-blocking background task 2: fetch full-screen UIA Tree Snapshot (with automatic listWindows fallback)
-  if (settings.smartSnapWindows) {
+  // Non-blocking background task 2: fetch full-screen UIA Tree Snapshot (静默预热，不扰动静止首帧选框)
+  if (settings.smartSnapWindows && typeof lukit.screen.getUiTreeSnapshot === "function") {
     const snapBounds = {
       x: session.virtualX,
       y: session.virtualY,
       width: session.width,
       height: session.height,
     };
-    const fallbackListWindows = () => {
-      if (windowsList.length > 0) return;
-      lukit.screen
-        .listWindows({ includeMinimized: false })
-        .then((res) => {
-          if (seq !== sessionLoadSeq) return;
-          windowsList = (res.windows ?? []).filter((w) => {
-            const titleLower = (w.title || "").trim().toLowerCase();
-            const procLower = (w.processName || "").trim().toLowerCase();
-            if (IGNORED_WINDOW_TITLES.has(titleLower)) return false;
-            if (IGNORED_PROCESS_NAMES.has(procLower)) return false;
-            return w.bounds.width >= 24 && w.bounds.height >= 24;
-          });
-          if (phase === "idle") {
-            snap.invalidateAndRefresh(cursorPos.x, cursorPos.y);
-          }
-        })
-        .catch(() => {});
-    };
-
-    if (typeof lukit.screen.getUiTreeSnapshot === "function") {
-      lukit.screen
-        .getUiTreeSnapshot({
-          bounds: snapBounds,
-          maxWindows: 10,
-          maxDepth: 20,
-          maxNodes: 3500,
-          timeoutMs: 220,
-          includeNames: false,
-          includeOffscreen: false,
-          minSize: 8,
-          includeTaskbar: true,
-        })
-        .then((snapshot) => {
-          if (seq !== sessionLoadSeq) return;
-          const idx = new UiTreeSpatialIndex(snapshot, IGNORED_WINDOW_TITLES, IGNORED_PROCESS_NAMES);
-          uiTreeIndex = idx;
-          if (idx.windows.length > 0) {
-            windowsList = idx.windows;
-          } else {
-            fallbackListWindows();
-          }
-          if (phase === "idle") {
-            snap.invalidateAndRefresh(cursorPos.x, cursorPos.y);
-          }
-        })
-        .catch(() => {
-          if (seq === sessionLoadSeq) fallbackListWindows();
-        });
-    } else {
-      fallbackListWindows();
-    }
+    lukit.screen
+      .getUiTreeSnapshot({
+        bounds: snapBounds,
+        maxWindows: 10,
+        maxDepth: 20,
+        maxNodes: 3500,
+        timeoutMs: 220,
+        includeNames: false,
+        includeOffscreen: false,
+        minSize: 8,
+        includeTaskbar: true,
+      })
+      .then((snapshot) => {
+        if (seq !== sessionLoadSeq) return;
+        const idx = new UiTreeSpatialIndex(snapshot, IGNORED_WINDOW_TITLES, IGNORED_PROCESS_NAMES);
+        uiTreeIndex = idx;
+        if (idx.windows.length > 0) {
+          windowsList = idx.windows;
+        }
+        if (phase === "idle") {
+          snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
+        }
+      })
+      .catch(() => {});
   }
 
-  // Non-blocking background task 3: build Rust WASM visual/text region index in dedicated Web Worker (0ms UI block!)
+  // Non-blocking background task 3: build Rust WASM visual/text region index in Worker (静默预热，不扰动静止首帧选框)
   const initW = session.width;
   const initH = session.height;
+  const initFrameUrl = session.frameUrl;
   const rgbaRef = rawRgba;
-  window.requestAnimationFrame(() => {
-    if (seq !== sessionLoadSeq || !rgbaRef) return;
-    void wasmRegionInitAsync(rgbaRef, initW, initH)
+  if (rgbaRef) {
+    void wasmRegionInitAsync(rgbaRef, initW, initH, initFrameUrl)
       .then((ok) => {
         if (seq !== sessionLoadSeq) return;
         wasmRegionReady = ok;
         if (ok && phase === "idle") {
-          snap.invalidateAndRefresh(cursorPos.x, cursorPos.y);
+          snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
         }
       })
       .catch(() => {});
-  });
+  }
 }
 
 function bootOverlayOnce(): void {
@@ -2040,13 +2211,21 @@ function bootOverlayOnce(): void {
       if (inFlightSessionId !== null || (session !== null && rawRgba !== null)) {
         return;
       }
-      if (shownFallbackTimer !== null) window.clearTimeout(shownFallbackTimer);
-      shownFallbackTimer = window.setTimeout(() => {
+      if (shownFallbackTimer !== null) {
+        window.clearTimeout(shownFallbackTimer);
         shownFallbackTimer = null;
-        if (inFlightSessionId === null && (session === null || rawRgba === null)) {
-          void activateSession();
-        }
-      }, 60);
+      }
+      if (parseHashMode()) {
+        // 快捷键直开带 #mode=...，无需等待 postMessage，0ms 立即激活
+        void activateSession();
+      } else {
+        shownFallbackTimer = window.setTimeout(() => {
+          shownFallbackTimer = null;
+          if (inFlightSessionId === null && (session === null || rawRgba === null)) {
+            void activateSession();
+          }
+        }, 60);
+      }
     } else if (ev.state === "hidden") {
       if (shownFallbackTimer !== null) {
         window.clearTimeout(shownFallbackTimer);
@@ -2076,12 +2255,16 @@ function bootOverlayOnce(): void {
   if (extractSessionFromParams(initialParams)) {
     void activateSession(initialParams);
   } else if (document.visibilityState === "visible") {
-    shownFallbackTimer = window.setTimeout(() => {
-      shownFallbackTimer = null;
-      if (inFlightSessionId === null && (session === null || rawRgba === null)) {
-        void activateSession();
-      }
-    }, 60);
+    if (parseHashMode()) {
+      void activateSession();
+    } else {
+      shownFallbackTimer = window.setTimeout(() => {
+        shownFallbackTimer = null;
+        if (inFlightSessionId === null && (session === null || rawRgba === null)) {
+          void activateSession();
+        }
+      }, 60);
+    }
   }
 }
 
