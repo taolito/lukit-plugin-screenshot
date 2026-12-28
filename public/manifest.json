@@ -1,7 +1,7 @@
 {
   "id": "screenshot",
   "name": "截图",
-  "version": "0.1.49",
+  "version": "0.1.62",
   "description": "对标 PixPin 的专业级截图与贴图工具：智能窗口与 UI 控件吸附、取色放大镜、Rust WASM 马赛克/模糊标注、多窗口置顶贴图、离线 OCR 识字、滚动长截图与 GIF 录屏。",
   "author": "taolito",
   "icon": "icon.svg",
@@ -120,32 +120,122 @@
     },
     {
       "id": "pin-clipboard",
-      "kind": "main",
-      "entry": "index.html",
+      "kind": "window",
+      "entry": "pin-action.html#action=pin-clipboard",
       "title": "剪贴板贴图",
       "shortcut": {
         "allow": true,
         "suggested": "Alt+T"
+      },
+      "windowMode": {
+        "mode": "custom",
+        "entry": "pin-action.html#action=pin-clipboard",
+        "width": 1,
+        "height": 1,
+        "x": -32000,
+        "y": -32000,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": false,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "ignoreCursorEvents": true,
+        "focus": false,
+        "hideMainWindow": false,
+        "hideOnBlur": false,
+        "reusable": false,
+        "performanceProfile": "low-memory"
+      }
+    },
+    {
+      "id": "pin-selected-text",
+      "kind": "window",
+      "entry": "pin-action.html#action=pin-selected-text",
+      "title": "选中文字贴图",
+      "shortcut": {
+        "allow": true,
+        "suggested": "Alt+Shift+T"
+      },
+      "windowMode": {
+        "mode": "custom",
+        "entry": "pin-action.html#action=pin-selected-text",
+        "width": 1,
+        "height": 1,
+        "x": -32000,
+        "y": -32000,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": false,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "ignoreCursorEvents": true,
+        "focus": false,
+        "hideMainWindow": false,
+        "hideOnBlur": false,
+        "reusable": false,
+        "performanceProfile": "low-memory"
       }
     },
     {
       "id": "pin-toggle-passthrough",
-      "kind": "main",
-      "entry": "index.html",
+      "kind": "window",
+      "entry": "pin-action.html#action=pin-toggle-passthrough",
       "title": "切换贴图穿透",
       "shortcut": {
         "allow": true,
         "suggested": "Alt+Shift+P"
+      },
+      "windowMode": {
+        "mode": "custom",
+        "entry": "pin-action.html#action=pin-toggle-passthrough",
+        "width": 1,
+        "height": 1,
+        "x": -32000,
+        "y": -32000,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": false,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "ignoreCursorEvents": true,
+        "focus": false,
+        "hideMainWindow": false,
+        "hideOnBlur": false,
+        "reusable": false,
+        "performanceProfile": "low-memory"
       }
     },
     {
       "id": "pin-toggle-visibility",
-      "kind": "main",
-      "entry": "index.html",
+      "kind": "window",
+      "entry": "pin-action.html#action=pin-toggle-visibility",
       "title": "隐藏/显示全部贴图",
       "shortcut": {
         "allow": true,
         "suggested": "Alt+Shift+H"
+      },
+      "windowMode": {
+        "mode": "custom",
+        "entry": "pin-action.html#action=pin-toggle-visibility",
+        "width": 1,
+        "height": 1,
+        "x": -32000,
+        "y": -32000,
+        "transparent": true,
+        "decorations": false,
+        "alwaysOnTop": false,
+        "resizable": false,
+        "skipTaskbar": true,
+        "excludeFromCapture": true,
+        "ignoreCursorEvents": true,
+        "focus": false,
+        "hideMainWindow": false,
+        "hideOnBlur": false,
+        "reusable": false,
+        "performanceProfile": "low-memory"
       }
     },
     {
@@ -188,7 +278,8 @@
         "excludeFromCapture": true,
         "focus": false,
         "reusable": false,
-        "performanceProfile": "balanced"
+        "performanceProfile": "balanced",
+        "hideOnBlur": false
       },
       "shortcut": {
         "allow": false
@@ -196,23 +287,13 @@
     },
     {
       "id": "settings",
-      "kind": "window",
-      "entry": "settings.html",
+      "kind": "main",
+      "entry": "index.html",
       "title": "截图设置",
-      "windowMode": {
-        "mode": "custom",
-        "entry": "settings.html",
-        "width": 580,
-        "height": 640,
-        "anchor": "center",
-        "decorations": true,
-        "resizable": true,
-        "focus": true,
-        "performanceProfile": "low-memory"
-      },
       "shortcut": {
         "allow": false
-      }
+      },
+      "route": "settings"
     },
     {
       "id": "long-frame",
@@ -288,6 +369,7 @@
     "screen.capture",
     "window.create",
     "window.overlay",
+    "selection.read",
     "clipboard.read",
     "clipboard.write",
     "clipboard.readImage",

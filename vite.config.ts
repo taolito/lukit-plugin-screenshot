@@ -16,6 +16,7 @@ export default defineConfig({
         settings: resolve(__dirname, "settings.html"),
         longFrame: resolve(__dirname, "long-frame.html"),
         longHud: resolve(__dirname, "long-hud.html"),
+        pinAction: resolve(__dirname, "pin-action.html"),
       },
     },
   },
