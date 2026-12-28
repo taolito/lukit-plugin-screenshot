@@ -89,7 +89,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         await ctx.closeOverlay({ keepFrameId: frameId });
         try {
           await writePromise;
-          await notifyUser(ctx.lukit, "截图已复制", `${region.width} × ${region.height} px`, showNotif);
         } catch (err) {
           await notifyUser(ctx.lukit, "复制截图失败", err instanceof Error ? err.message : String(err), true);
         } finally {
@@ -107,7 +106,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
       try {
         const base64 = await b64Promise;
         await ctx.lukit.clipboard.writeImage({ base64 });
-        await notifyUser(ctx.lukit, "截图已复制", `${w} × ${h} px`, showNotif);
       } catch (err) {
         await notifyUser(ctx.lukit, "复制截图失败", err instanceof Error ? err.message : String(err), true);
       }
@@ -135,7 +133,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         await ctx.closeOverlay({ keepFrameId: frameId });
         try {
           await writePromise;
-          await notifyUser(ctx.lukit, "已复制为图片文件", fileName, showNotif);
         } catch (err) {
           await notifyUser(ctx.lukit, "复制图片文件失败", err instanceof Error ? err.message : String(err), true);
         } finally {
@@ -151,7 +148,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
       try {
         const base64 = await b64Promise;
         await ctx.lukit.clipboard.writeImageFile({ base64, fileName });
-        await notifyUser(ctx.lukit, "已复制为图片文件", fileName, showNotif);
       } catch (err) {
         await notifyUser(ctx.lukit, "复制图片文件失败", err instanceof Error ? err.message : String(err), true);
       }
@@ -344,8 +340,8 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         instanceId: blobKey,
         entry: `pin.html#${hashParams.toString()}`,
         mode: "custom",
-        width: Math.max(24, Math.round(pr.w / sf)),
-        height: Math.max(24, Math.round(pr.h / sf)),
+        width: Math.max(24, Math.round(pr.w / sf)) + 28,
+        height: Math.max(24, Math.round(pr.h / sf)) + 28,
         transparent: true,
         decorations: false,
         alwaysOnTop: true,
@@ -353,6 +349,7 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         excludeFromCapture: true,
         hideOnBlur: false,
         focus: true,
+        reusable: false,
         performanceProfile: "balanced",
       });
       if (pinWin?.label) {
@@ -393,7 +390,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
       if (silentMode) {
         if (text) {
           await ctx.lukit.clipboard.write(text);
-          await notifyUser(ctx.lukit, "OCR 已自动复制", text.slice(0, 80), settings.showNotification);
           await ctx.closeOverlay();
           return;
         }

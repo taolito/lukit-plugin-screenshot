@@ -1,6 +1,6 @@
 import type { LukitClient, OcrLine } from "@taolito/lukit-plugin-sdk";
 import { ICONS } from "../icons";
-import { notifyUser, saveSettings, type PluginSettings } from "../sdk";
+import { saveSettings, type PluginSettings } from "../sdk";
 import type { Rect } from "./types";
 
 export interface OcrUiStateUpdate {
@@ -120,7 +120,6 @@ export function createOcrUiController(deps: OcrUiControllerDeps): OcrUiControlle
         const txt = getSelectedOrAllOcrText();
         if (txt) {
           await deps.lukit.clipboard.write(txt);
-          await notifyUser(deps.lukit, "OCR 已自动复制", txt.slice(0, 80), next.showNotification);
           await deps.closeOverlay();
         } else {
           deps.showToast("已开启：下次点击 OCR 将直接复制到剪贴板", 1800);
@@ -133,12 +132,6 @@ export function createOcrUiController(deps: OcrUiControllerDeps): OcrUiControlle
       const txt = getSelectedOrAllOcrText();
       if (!txt) return;
       await deps.lukit.clipboard.write(txt);
-      await notifyUser(
-        deps.lukit,
-        "OCR 文字已复制",
-        txt.slice(0, 80),
-        deps.getSettings().showNotification
-      );
       await deps.closeOverlay();
     });
   }

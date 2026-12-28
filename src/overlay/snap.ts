@@ -58,6 +58,9 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
   } | null = null;
 
   let lastVisualQueryPos = { x: -9999, y: -9999 };
+  let lastMovePos = { x: -9999, y: -9999 };
+  let lastMoveAt = 0;
+  let settleSnapTimer: number | null = null;
   let inspectSeq = 0;
   let lastInspectAt = 0;
   let lastInspectCursor = { x: -9999, y: -9999 };
@@ -67,6 +70,8 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
   let visualWaitTimer: number | null = null;
   let pendingExpansionCommit: { stack: SnapCandidate[]; levelIdx: number } | null = null;
   let userLockedLevel = false;
+  let initialRevealPos: { x: number; y: number } | null = null;
+  let stationaryUpgradedOnce = false;
 
   function clearSnapDeferTimers(): void {
     if (expansionHysteresisTimer) {
@@ -85,9 +90,17 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       window.clearTimeout(inspectDebounceTimer);
       inspectDebounceTimer = null;
     }
+    if (settleSnapTimer) {
+      window.clearTimeout(settleSnapTimer);
+      settleSnapTimer = null;
+    }
+    lastMovePos = { x: -9999, y: -9999 };
+    lastMoveAt = 0;
     clearSnapDeferTimers();
     lockedSnapCandidate = null;
     userLockedLevel = false;
+    initialRevealPos = null;
+    stationaryUpgradedOnce = false;
     regionStack = [];
     regionLevelIdx = 0;
     hoverSnapRect = null;
@@ -169,6 +182,7 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     if (regionStack.length <= 1) return;
     clearSnapDeferTimers();
     userLockedLevel = true;
+    initialRevealPos = null;
     const nextIdx = (regionLevelIdx + delta + regionStack.length) % regionStack.length;
     applyRegionStackLevel(nextIdx);
   }
@@ -507,19 +521,47 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       return;
     }
 
+    if (
+      initialRevealPos &&
+      Math.hypot(cssX - initialRevealPos.x, cssY - initialRevealPos.y) >= 3
+    ) {
+      initialRevealPos = null;
+    }
+
     if (uiaCacheRect && !pointInRect(uiaCacheRect, cssX, cssY)) {
       uiaCacheRect = null;
     }
+
+    const nowMove = performance.now();
+    const moveDt = Math.max(1, nowMove - lastMoveAt);
+    const moveDist = lastMoveAt > 0 ? Math.hypot(cssX - lastMovePos.x, cssY - lastMovePos.y) : 0;
+    const isFastMove = lastMoveAt > 0 && moveDt < 80 && moveDist / moveDt > 1.25;
+    lastMovePos = { x: cssX, y: cssY };
+    lastMoveAt = nowMove;
 
     const distVisual = Math.hypot(cssX - lastVisualQueryPos.x, cssY - lastVisualQueryPos.y);
     const insideCurrent = hoverSnapRect !== null && pointInRect(hoverSnapRect, cssX, cssY);
     if (!insideCurrent) {
       userLockedLevel = false;
     }
-    if (!insideCurrent || distVisual >= 5) {
+    if (!insideCurrent || distVisual >= 8) {
       lastVisualQueryPos = { x: cssX, y: cssY };
-      rebuildRegionStack(cssX, cssY, insideCurrent && userLockedLevel);
+      rebuildRegionStack(cssX, cssY, insideCurrent && userLockedLevel, isFastMove);
+      if (isFastMove) {
+        if (settleSnapTimer) window.clearTimeout(settleSnapTimer);
+        settleSnapTimer = window.setTimeout(() => {
+          settleSnapTimer = null;
+          if (ctx.getPhase() === "idle") {
+            const cp = ctx.getCursorPos();
+            rebuildRegionStack(cp.x, cp.y, userLockedLevel, false);
+          }
+        }, 45);
+      } else if (settleSnapTimer) {
+        window.clearTimeout(settleSnapTimer);
+        settleSnapTimer = null;
+      }
     }
+    if (isFastMove) return;
 
     if (!settings.smartSnapElements) return;
     const uiTreeIndex = ctx.getUiTreeIndex();
@@ -593,9 +635,54 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     updateSmartSnap(cssX, cssY);
   }
 
+  function setInitialUiaRect(rect: Rect | null): void {
+    uiaCacheRect = rect;
+  }
+
+  function isFineCandidate(c: SnapCandidate | null): boolean {
+    return Boolean(c && (c.source === "uia" || c.source === "visual"));
+  }
+
+  /**
+   * PixPin 风格首帧一步亮框：同步产出初始吸附结果，不触发延迟二次单点探测或异步视觉收缩。
+   * 若首帧已拿到精细控件框，锁定静止态，后续后台 UI 树与 WASM 仅静默预热，直到鼠标移动。
+   */
+  function revealInitialSnap(cssX: number, cssY: number): void {
+    initialRevealPos = { x: cssX, y: cssY };
+    stationaryUpgradedOnce = false;
+    lastVisualQueryPos = { x: cssX, y: cssY };
+    rebuildRegionStack(cssX, cssY, false, true);
+    if (isFineCandidate(lockedSnapCandidate)) {
+      stationaryUpgradedOnce = true;
+    }
+  }
+
+  /**
+   * 后台数据源（完整 UI 树 / WASM 视觉索引 / 迟到单点探测）就绪回调：
+   * - 鼠标仍在初始落点静止且已亮出精细框：静默预热索引，不原地收缩选框。
+   * - 鼠标仍在初始落点静止且首帧仅回退到粗粒度窗口/屏幕：最多允许平滑升级一次。
+   * - 鼠标已移动：立即按常规逻辑刷新。
+   */
+  function onBackgroundSourceReady(cssX: number, cssY: number): void {
+    if (ctx.getPhase() !== "idle") return;
+    if (initialRevealPos !== null) {
+      if (stationaryUpgradedOnce) return;
+      lastVisualQueryPos = { x: -9999, y: -9999 };
+      rebuildRegionStack(cssX, cssY, false, false);
+      if (isFineCandidate(lockedSnapCandidate)) {
+        stationaryUpgradedOnce = true;
+      }
+      return;
+    }
+    invalidateAndRefresh(cssX, cssY);
+  }
+
   return {
     reset,
     invalidateAndRefresh,
+    setInitialUiaRect,
+    revealInitialSnap,
+    onBackgroundSourceReady,
     clearSnapDeferTimers,
     rebuildRegionStack,
     updateSmartSnap,

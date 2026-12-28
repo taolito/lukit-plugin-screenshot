@@ -28,6 +28,12 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
   let magCoordEl: HTMLDivElement | null = null;
   let magSwatchEl: HTMLSpanElement | null = null;
   let magColorEl: HTMLSpanElement | null = null;
+  let lastPhysX = -99999;
+  let lastPhysY = -99999;
+  let lastLeft = -99999;
+  let lastTop = -99999;
+  let lastScale = -1;
+  let lastColorStr = "";
 
   function mount(parent: HTMLElement): void {
     magnifierEl = document.createElement("div");
@@ -70,6 +76,12 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
 
   function hide(): void {
     magnifierEl?.classList.add("hidden");
+    lastPhysX = -99999;
+    lastPhysY = -99999;
+    lastLeft = -99999;
+    lastTop = -99999;
+    lastScale = -1;
+    lastColorStr = "";
   }
 
   function update(): void {
@@ -98,51 +110,65 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
     left = Math.max(mon.x + pad, Math.min(mon.x + mon.w - boxW - pad, left));
     top = Math.max(mon.y + pad, Math.min(mon.y + mon.h - boxH - pad, top));
 
-    magnifierEl.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0) scale(${s})`;
-
-    // Draw 15x10 zoomed pixels directly from memory rawRgba (0.02ms, ZERO GPU readback stall)
-    const rawRgba = deps.getRawRgba();
-    const session = deps.getSession();
-    if (rawRgba && session) {
-      const sw = session.width;
-      const sh = session.height;
-      const dst = magSrcImg.data;
-      const x0 = phys.x - 7;
-      const y0 = phys.y - 5;
-      let di = 0;
-      for (let dy = 0; dy < 10; dy++) {
-        const sy = y0 + dy;
-        const inY = sy >= 0 && sy < sh;
-        const rowOff = inY ? sy * sw * 4 : 0;
-        for (let dx = 0; dx < 15; dx++) {
-          const sx = x0 + dx;
-          if (inY && sx >= 0 && sx < sw) {
-            const si = rowOff + sx * 4;
-            dst[di] = rawRgba[si];
-            dst[di + 1] = rawRgba[si + 1];
-            dst[di + 2] = rawRgba[si + 2];
-            dst[di + 3] = 255;
-          } else {
-            dst[di] = 18;
-            dst[di + 1] = 20;
-            dst[di + 2] = 26;
-            dst[di + 3] = 255;
-          }
-          di += 4;
-        }
-      }
-      magSrcCtx.putImageData(magSrcImg, 0, 0);
-      magCtx.imageSmoothingEnabled = false;
-      magCtx.drawImage(magSrcCanvas, 0, 0, 15, 10, 0, 0, 156, 104);
+    const rl = Math.round(left);
+    const rt = Math.round(top);
+    if (rl !== lastLeft || rt !== lastTop || s !== lastScale) {
+      lastLeft = rl;
+      lastTop = rt;
+      lastScale = s;
+      magnifierEl.style.transform = `translate3d(${rl}px, ${rt}px, 0) scale(${s})`;
     }
 
-    magCtx.strokeStyle = "rgba(58, 160, 255, 0.95)";
-    magCtx.lineWidth = 1.5;
-    magCtx.strokeRect(72.5, 47.5, 11, 10);
+    const colorStr = deps.formatColor(r, g, b);
+    if (phys.x !== lastPhysX || phys.y !== lastPhysY) {
+      lastPhysX = phys.x;
+      lastPhysY = phys.y;
+      const rawRgba = deps.getRawRgba();
+      const session = deps.getSession();
+      if (rawRgba && session) {
+        const sw = session.width;
+        const sh = session.height;
+        const dst = magSrcImg.data;
+        const x0 = phys.x - 7;
+        const y0 = phys.y - 5;
+        let di = 0;
+        for (let dy = 0; dy < 10; dy++) {
+          const sy = y0 + dy;
+          const inY = sy >= 0 && sy < sh;
+          const rowOff = inY ? sy * sw * 4 : 0;
+          for (let dx = 0; dx < 15; dx++) {
+            const sx = x0 + dx;
+            if (inY && sx >= 0 && sx < sw) {
+              const si = rowOff + sx * 4;
+              dst[di] = rawRgba[si];
+              dst[di + 1] = rawRgba[si + 1];
+              dst[di + 2] = rawRgba[si + 2];
+              dst[di + 3] = 255;
+            } else {
+              dst[di] = 18;
+              dst[di + 1] = 20;
+              dst[di + 2] = 26;
+              dst[di + 3] = 255;
+            }
+            di += 4;
+          }
+        }
+        magSrcCtx.putImageData(magSrcImg, 0, 0);
+        magCtx.imageSmoothingEnabled = false;
+        magCtx.drawImage(magSrcCanvas, 0, 0, 15, 10, 0, 0, 156, 104);
+      }
 
-    if (magCoordEl) magCoordEl.textContent = `${phys.x}, ${phys.y}`;
-    if (magSwatchEl) magSwatchEl.style.backgroundColor = `rgb(${r},${g},${b})`;
-    if (magColorEl) magColorEl.textContent = deps.formatColor(r, g, b);
+      magCtx.strokeStyle = "rgba(58, 160, 255, 0.95)";
+      magCtx.lineWidth = 1.5;
+      magCtx.strokeRect(72.5, 47.5, 11, 10);
+
+      if (magCoordEl) magCoordEl.textContent = `${phys.x}, ${phys.y}`;
+      if (magSwatchEl) magSwatchEl.style.backgroundColor = `rgb(${r},${g},${b})`;
+    }
+    if (colorStr !== lastColorStr) {
+      lastColorStr = colorStr;
+      if (magColorEl) magColorEl.textContent = colorStr;
+    }
   }
 
   return { mount, update, hide };
