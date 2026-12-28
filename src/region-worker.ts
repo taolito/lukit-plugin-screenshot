@@ -27,7 +27,15 @@ interface VisualRegionRect {
 
 type WorkerInMessage =
   | { type: "warmup"; wasmUrl: string }
-  | { type: "init"; reqId: number; wasmUrl: string; rgba: ArrayBuffer; width: number; height: number }
+  | {
+      type: "init";
+      reqId: number;
+      wasmUrl: string;
+      frameUrl?: string;
+      rgba?: ArrayBuffer;
+      width: number;
+      height: number;
+    }
   | {
       type: "detect";
       reqId: number;
@@ -105,8 +113,26 @@ self.onmessage = async (ev: MessageEvent<WorkerInMessage>) => {
 
   if (msg.type === "init") {
     try {
+      let buf: ArrayBuffer | undefined = msg.rgba;
+      if (!buf && msg.frameUrl) {
+        try {
+          const resp = await fetch(msg.frameUrl);
+          if (!resp.ok) {
+            self.postMessage({ type: "init-result", reqId: msg.reqId, ok: false, fetchFailed: true });
+            return;
+          }
+          buf = await resp.arrayBuffer();
+        } catch {
+          self.postMessage({ type: "init-result", reqId: msg.reqId, ok: false, fetchFailed: true });
+          return;
+        }
+      }
+      if (!buf) {
+        self.postMessage({ type: "init-result", reqId: msg.reqId, ok: false });
+        return;
+      }
       const core = await ensureCore(msg.wasmUrl);
-      const rgba = new Uint8Array(msg.rgba);
+      const rgba = new Uint8Array(buf);
       const len = rgba.byteLength;
       const ptr = core.wasm_alloc(len);
       if (!ptr) {

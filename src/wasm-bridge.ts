@@ -522,7 +522,7 @@ let regionWorkerFailed = false;
 let regionWorkerReqSeq = 0;
 let regionUsingMainFallback = false;
 
-const pendingInitResolvers = new Map<number, (ok: boolean) => void>();
+const pendingInitResolvers = new Map<number, (res: { ok: boolean; fetchFailed?: boolean }) => void>();
 const pendingDetectResolvers = new Map<number, (rects: VisualRegionRect[]) => void>();
 
 function getWasmAssetUrl(): string {
@@ -545,7 +545,7 @@ function getOrCreateRegionWorker(): Worker | null {
         const resolve = pendingInitResolvers.get(msg.reqId);
         if (resolve) {
           pendingInitResolvers.delete(msg.reqId);
-          resolve(Boolean(msg.ok));
+          resolve({ ok: Boolean(msg.ok), fetchFailed: Boolean(msg.fetchFailed) });
         }
       } else if (msg.type === "detect-result") {
         const resolve = pendingDetectResolvers.get(msg.reqId);
@@ -565,7 +565,7 @@ function getOrCreateRegionWorker(): Worker | null {
       if (regionWorker === worker) {
         regionWorker = null;
       }
-      for (const resolve of pendingInitResolvers.values()) resolve(false);
+      for (const resolve of pendingInitResolvers.values()) resolve({ ok: false });
       pendingInitResolvers.clear();
       for (const resolve of pendingDetectResolvers.values()) resolve([]);
       pendingDetectResolvers.clear();
@@ -589,40 +589,64 @@ export function warmupRegionWorker(): void {
   }
 }
 
-/** 在 Web Worker 后台线程初始化视觉区域索引（0ms 阻塞 UI 主线程）；失败自动降级主线程 */
+/** 在 Web Worker 后台线程初始化视觉区域索引（优先 Worker 自主 fetch frameUrl 实现主线程 0 字节拷贝）；失败自动降级 */
 export async function wasmRegionInitAsync(
   rgba: Uint8ClampedArray | Uint8Array,
   width: number,
-  height: number
+  height: number,
+  frameUrl?: string
 ): Promise<boolean> {
   const worker = getOrCreateRegionWorker();
   if (worker) {
     regionUsingMainFallback = false;
-    const reqId = ++regionWorkerReqSeq;
-    // 复制一份 RGBA 缓冲区并以 Transferable 零拷贝移交 Worker，保留主线程 origImageData 不被 detach
-    const copy = new Uint8Array(rgba.byteLength);
-    copy.set(rgba);
-    const ok = await new Promise<boolean>((resolve) => {
-      pendingInitResolvers.set(reqId, resolve);
-      try {
-        worker.postMessage(
-          {
+    if (frameUrl) {
+      const reqId = ++regionWorkerReqSeq;
+      const res = await new Promise<{ ok: boolean; fetchFailed?: boolean }>((resolve) => {
+        pendingInitResolvers.set(reqId, resolve);
+        try {
+          worker.postMessage({
             type: "init",
             reqId,
             wasmUrl: getWasmAssetUrl(),
-            rgba: copy.buffer,
+            frameUrl,
             width,
             height,
-          },
-          [copy.buffer]
-        );
-      } catch {
-        pendingInitResolvers.delete(reqId);
-        resolve(false);
-      }
-    });
-    if (ok) return true;
-    if (!regionWorkerFailed) return false;
+          });
+        } catch {
+          pendingInitResolvers.delete(reqId);
+          resolve({ ok: false, fetchFailed: true });
+        }
+      });
+      if (res.ok) return true;
+      if (!res.fetchFailed && !regionWorkerFailed) return false;
+    }
+
+    if (!regionWorkerFailed) {
+      const reqId = ++regionWorkerReqSeq;
+      const copy = new Uint8Array(rgba.byteLength);
+      copy.set(rgba);
+      const res = await new Promise<{ ok: boolean }>((resolve) => {
+        pendingInitResolvers.set(reqId, resolve);
+        try {
+          worker.postMessage(
+            {
+              type: "init",
+              reqId,
+              wasmUrl: getWasmAssetUrl(),
+              rgba: copy.buffer,
+              width,
+              height,
+            },
+            [copy.buffer]
+          );
+        } catch {
+          pendingInitResolvers.delete(reqId);
+          resolve({ ok: false });
+        }
+      });
+      if (res.ok) return true;
+      if (!regionWorkerFailed) return false;
+    }
   }
   regionUsingMainFallback = true;
   return wasmRegionInit(rgba, width, height);
