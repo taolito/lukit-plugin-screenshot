@@ -1,6 +1,6 @@
 {
   "name": "lukit-plugin-screenshot",
-  "version": "0.1.40",
+  "version": "0.1.48",
   "private": true,
   "type": "module",
   "description": "对标 PixPin 的全功能 Lukit 截图插件（Rust WASM 内核 + 智能选区/取色/标注/贴图/离线 OCR/滚动长截图/GIF 录屏）",
@@ -13,7 +13,7 @@
     "pack": "npm run build && node scripts/pack.mjs"
   },
   "dependencies": {
-    "@taolito/lukit-plugin-sdk": "^0.2.40",
+    "@taolito/lukit-plugin-sdk": "^0.2.43",
     "mp4-muxer": "^5.2.2"
   },
   "devDependencies": {

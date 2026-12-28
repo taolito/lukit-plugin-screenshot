@@ -1,9 +1,38 @@
-import type { DesktopWindowInfo, DisplayRect, UiElementRole, UiTreeNode, UiTreeSnapshotResult } from "@taolito/lukit-plugin-sdk";
+import type { DesktopWindowInfo, DisplayRect, ElementRectInfo, UiElementRole, UiTreeNode, UiTreeSnapshotResult } from "@taolito/lukit-plugin-sdk";
 
 const CELL_SIZE = 64;
 
 /** UIA 角色中不适合作为独立截图吸附目标的噪声节点 */
 const IGNORED_ROLES = new Set<string>(["separator", "thumb", "toolTip"]);
+
+/** 语义叶容器角色（对标 PixPin 默认首选吸附层：列表项、按钮、标签页、输入框等） */
+const SEMANTIC_ITEM_ROLES = new Set<string>([
+  "listItem",
+  "treeItem",
+  "dataItem",
+  "menuItem",
+  "tabItem",
+  "button",
+  "splitButton",
+  "edit",
+  "combobox",
+  "checkbox",
+  "radio",
+  "slider",
+  "spinner",
+  "headerItem",
+  "image",
+]);
+
+/** 细粒度子叶节点角色（放在滚轮下钻层，不抢占父级列表项的默认锁行） */
+const SUB_LEAF_ROLES = new Set<string>(["text", "hyperlink", "progressBar"]);
+
+/** 获取 UIA 角色的语义层级：2=交互/列表项首选层，1=内部文字碎片层，0=结构容器层 */
+export function getRoleSemanticTier(role: UiElementRole): number {
+  if (SEMANTIC_ITEM_ROLES.has(role)) return 2;
+  if (SUB_LEAF_ROLES.has(role)) return 1;
+  return 0;
+}
 
 /** 将跨平台归一化 UIA 角色映射为简洁中文标签 */
 export function roleToChineseLabel(role: UiElementRole): string {
@@ -73,6 +102,9 @@ export interface UiTreeHit {
   label: string;
   depth: number;
   isWindowRoot: boolean;
+  parentIdx: number;
+  windowIdx: number;
+  semanticTier: number;
 }
 
 interface IndexedWindow {
@@ -85,10 +117,18 @@ interface IndexedWindow {
   y2: number;
 }
 
+/** 点到矩形边缘的欧氏距离（点在矩形内返回 0） */
+function distPointToDisplayRect(x: number, y: number, r: DisplayRect): number {
+  const dx = x < r.x ? r.x - x : x > r.x + r.width ? x - (r.x + r.width) : 0;
+  const dy = y < r.y ? r.y - y : y > r.y + r.height ? y - (r.y + r.height) : 0;
+  return Math.hypot(dx, dy);
+}
+
 /**
  * 全屏 UIA 控件树 64px 空间网格索引：
  * - 截屏激活时一次性构建（< 2ms）
  * - 鼠标移动时 O(1) 零 IPC 实时查询，并严格执行 Z-Order 窗口遮挡裁剪
+ * - 支持兄弟列表项邻近吸附与动态深层节点增量写入
  */
 export class UiTreeSpatialIndex {
   readonly source: string;
@@ -104,6 +144,8 @@ export class UiTreeSpatialIndex {
   private readonly gridW: number;
   private readonly gridH: number;
   private readonly cells: number[][];
+  /** 通过父子节点几何排布自动识别的列表项/工具栏项下标集合（兼容 WebView2/Electron 中 role=group/pane/custom 的列表） */
+  private readonly geometricItemSet = new Set<number>();
 
   constructor(
     snapshot: UiTreeSnapshotResult,
@@ -113,7 +155,7 @@ export class UiTreeSpatialIndex {
     this.source = snapshot.source || "unknown";
     this.elapsedMs = snapshot.elapsedMs || 0;
     this.truncated = Boolean(snapshot.truncated);
-    this.nodes = snapshot.nodes ?? [];
+    this.nodes = [...(snapshot.nodes ?? [])];
 
     // 1. 过滤掉本插件浮层与系统噪声窗口，保持宿主的 Z-Order（0 = 最前）
     const rawWins = snapshot.windows ?? [];
@@ -150,36 +192,106 @@ export class UiTreeSpatialIndex {
     this.gridH = Math.max(1, Math.ceil(Math.max(1, vp.height) / CELL_SIZE));
     this.cells = new Array<number[]>(this.gridW * this.gridH);
 
-    // 3. 将所有有效控件节点插入空间网格
+    // 3. 基于父子节点几何排布自动识别 WebView2/Electron/Fluent 中的列表项（不依赖 role==="listItem" 白名单）
+    this.detectGeometricListItems();
+
+    // 4. 将所有有效控件节点插入空间网格
     for (let i = 0; i < this.nodes.length; i++) {
-      const node = this.nodes[i];
-      if (!this.validWinOrigSet.has(node.windowIdx)) continue;
-      if (IGNORED_ROLES.has(node.role)) continue;
-      const b = node.bounds;
-      if (!b || b.width < 8 || b.height < 8) continue;
+      this.indexNodeIntoGrid(i, this.nodes[i]);
+    }
+  }
 
-      const gx0 = Math.max(0, Math.min(this.gridW - 1, Math.floor((b.x - this.originX) / CELL_SIZE)));
-      const gy0 = Math.max(0, Math.min(this.gridH - 1, Math.floor((b.y - this.originY) / CELL_SIZE)));
-      const gx1 = Math.max(0, Math.min(this.gridW - 1, Math.floor((b.x + b.width - 1 - this.originX) / CELL_SIZE)));
-      const gy1 = Math.max(0, Math.min(this.gridH - 1, Math.floor((b.y + b.height - 1 - this.originY) / CELL_SIZE)));
+  /**
+   * 几何列表项识别：若同一父节点下存在 >= 3 个宽度/高度相近且纵向（或横向）整齐排列的直接子节点，
+   * 无论其 UIA 角色是 group / pane / custom，一律提升为语义项（semanticTier = 2）。
+   */
+  private detectGeometricListItems(): void {
+    const byParent = new Map<number, number[]>();
+    for (let i = 0; i < this.nodes.length; i++) {
+      const n = this.nodes[i];
+      if (n.parentIdx < 0 || !this.validWinOrigSet.has(n.windowIdx)) continue;
+      if (IGNORED_ROLES.has(n.role) || n.role === "scrollBar" || n.role === "window") continue;
+      const b = n.bounds;
+      // 仅对典型列表行尺寸做几何识别（宽 >= 100px，高 20~120px），避免误把小图标或文字碎片提升为列表项
+      if (!b || b.width < 100 || b.height < 20 || b.height > 120) continue;
+      let list = byParent.get(n.parentIdx);
+      if (!list) {
+        list = [];
+        byParent.set(n.parentIdx, list);
+      }
+      list.push(i);
+    }
 
-      for (let gy = gy0; gy <= gy1; gy++) {
-        const row = gy * this.gridW;
-        for (let gx = gx0; gx <= gx1; gx++) {
-          const cellIdx = row + gx;
-          let bucket = this.cells[cellIdx];
-          if (!bucket) {
-            bucket = [];
-            this.cells[cellIdx] = bucket;
-          }
-          bucket.push(i);
+    for (const children of byParent.values()) {
+      if (children.length < 3) continue;
+
+      // 严格纵向列表行检测：宽度高度一致（>= 85%）、左边缘对齐（<= 16px）、纵向顺序不重叠
+      const vSorted = [...children].sort((a, b) => this.nodes[a].bounds.y - this.nodes[b].bounds.y);
+      const widths = vSorted.map((i) => this.nodes[i].bounds.width).sort((a, b) => a - b);
+      const medW = widths[widths.length >> 1];
+      const xs = vSorted.map((i) => this.nodes[i].bounds.x).sort((a, b) => a - b);
+      const medX = xs[xs.length >> 1];
+
+      const vMatched: number[] = [];
+      let prevBottom = -Infinity;
+      for (const idx of vSorted) {
+        const b = this.nodes[idx].bounds;
+        const wRatio = Math.min(b.width, medW) / Math.max(1, Math.max(b.width, medW));
+        if (wRatio >= 0.85 && Math.abs(b.x - medX) <= 16 && b.y >= prevBottom - 4) {
+          vMatched.push(idx);
+          prevBottom = Math.max(prevBottom, b.y + b.height);
         }
+      }
+      if (vMatched.length >= 3) {
+        for (const idx of vMatched) this.geometricItemSet.add(idx);
+      }
+    }
+  }
+
+  private getNodeSemanticTier(idx: number): number {
+    if (this.geometricItemSet.has(idx)) return 2;
+    return getRoleSemanticTier(this.nodes[idx].role);
+  }
+
+  private getNodeDisplayLabel(idx: number): string {
+    const role = this.nodes[idx].role;
+    if (this.geometricItemSet.has(idx) && (role === "group" || role === "pane" || role === "custom")) {
+      return "列表项";
+    }
+    return roleToChineseLabel(role);
+  }
+
+  private indexNodeIntoGrid(nodeIdx: number, node: UiTreeNode): void {
+    if (!this.validWinOrigSet.has(node.windowIdx)) return;
+    if (IGNORED_ROLES.has(node.role)) return;
+    const b = node.bounds;
+    if (!b || b.width < 8 || b.height < 8) return;
+
+    const gx0 = Math.max(0, Math.min(this.gridW - 1, Math.floor((b.x - this.originX) / CELL_SIZE)));
+    const gy0 = Math.max(0, Math.min(this.gridH - 1, Math.floor((b.y - this.originY) / CELL_SIZE)));
+    const gx1 = Math.max(0, Math.min(this.gridW - 1, Math.floor((b.x + b.width - 1 - this.originX) / CELL_SIZE)));
+    const gy1 = Math.max(0, Math.min(this.gridH - 1, Math.floor((b.y + b.height - 1 - this.originY) / CELL_SIZE)));
+
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const row = gy * this.gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const cellIdx = row + gx;
+        let bucket = this.cells[cellIdx];
+        if (!bucket) {
+          bucket = [];
+          this.cells[cellIdx] = bucket;
+        }
+        bucket.push(nodeIdx);
       }
     }
   }
 
   get hasNodes(): boolean {
     return this.nodes.length > 0 && this.source !== "unsupported";
+  }
+
+  get hasWindows(): boolean {
+    return this.indexedWindows.length > 0;
   }
 
   /** 查找物理坐标 (absX, absY) 下 Z-Order 最靠前的可见窗口 */
@@ -194,23 +306,301 @@ export class UiTreeSpatialIndex {
   }
 
   /**
+   * 动态补全深层被截断的 UIA 控件节点（由 inspectElementAt 点查返回后回写网格索引）
+   */
+  insertDynamicNode(absX: number, absY: number, bounds: DisplayRect, role: UiElementRole = "listItem"): boolean {
+    const topWin = this.findTopWindowAt(absX, absY);
+    if (!topWin) return false;
+    if (bounds.width < 12 || bounds.height < 12) return false;
+
+    const gx = Math.floor((absX - this.originX) / CELL_SIZE);
+    const gy = Math.floor((absY - this.originY) / CELL_SIZE);
+    if (gx < 0 || gx >= this.gridW || gy < 0 || gy >= this.gridH) return false;
+
+    // 检查是否已存在近似重合节点，避免重复写入
+    const bucket = this.cells[gy * this.gridW + gx];
+    if (bucket) {
+      for (let i = 0; i < bucket.length; i++) {
+        const ex = this.nodes[bucket[i]];
+        if (ex.windowIdx !== topWin.origIdx) continue;
+        const eb = ex.bounds;
+        if (
+          Math.abs(eb.x - bounds.x) <= 6 &&
+          Math.abs(eb.y - bounds.y) <= 6 &&
+          Math.abs(eb.width - bounds.width) <= 8 &&
+          Math.abs(eb.height - bounds.height) <= 8
+        ) {
+          return false;
+        }
+      }
+    }
+
+    // 尝试找到包裹该节点的最小父容器作为 parentIdx，方便兄弟项归组
+    let bestParentIdx = -1;
+    let bestParentArea = Infinity;
+    if (bucket) {
+      const nodeArea = bounds.width * bounds.height;
+      for (let i = 0; i < bucket.length; i++) {
+        const idx = bucket[i];
+        const cand = this.nodes[idx];
+        if (cand.windowIdx !== topWin.origIdx) continue;
+        const cb = cand.bounds;
+        const cArea = cb.width * cb.height;
+        if (
+          cArea > nodeArea * 1.15 &&
+          cArea < bestParentArea &&
+          bounds.x >= cb.x - 4 &&
+          bounds.y >= cb.y - 4 &&
+          bounds.x + bounds.width <= cb.x + cb.width + 4 &&
+          bounds.y + bounds.height <= cb.y + cb.height + 4
+        ) {
+          bestParentArea = cArea;
+          bestParentIdx = idx;
+        }
+      }
+    }
+
+    const newIdx = this.nodes.length;
+    const newNode: UiTreeNode = {
+      id: newIdx,
+      bounds,
+      role,
+      depth: bestParentIdx >= 0 ? this.nodes[bestParentIdx].depth + 1 : 12,
+      parentIdx: bestParentIdx,
+      windowIdx: topWin.origIdx,
+    };
+    this.nodes.push(newNode);
+    this.indexNodeIntoGrid(newIdx, newNode);
+    return true;
+  }
+
+  /**
+   * 批量写入 SDK v0.2.43+ `inspectElementAt(..., { includeAncestors: true, includeSiblings: true })` 返回的：
+   * 1) 完整祖先链（按 depthOffset 自顶向下重建连续 parentIdx 链，支持滚轮/Tab 逐层缩放）
+   * 2) 同父级或自动上溯（depthOffset: 0 / -1 / -2）命中的全部可见兄弟行，统一归组并标记为语义列表项
+   * 3) 命中叶子元素本身（位于文字/图标上时保留叶子角色，位于整行留白时同步归入行组）
+   * 返回本次新增或提升语义层级的节点数。
+   */
+  ingestInspectElementResult(absX: number, absY: number, elem: ElementRectInfo): number {
+    const topWin = this.findTopWindowAt(absX, absY);
+    if (!topWin) return 0;
+
+    const winW = Math.max(1, topWin.x2 - topWin.x1);
+    const winH = Math.max(1, topWin.y2 - topWin.y1);
+    const winArea = winW * winH;
+    let changedCount = 0;
+
+    const isNearWindowRoot = (b: DisplayRect): boolean =>
+      Math.abs(b.x - topWin.x1) <= 8 &&
+      Math.abs(b.y - topWin.y1) <= 8 &&
+      Math.abs(b.width - winW) <= 16 &&
+      Math.abs(b.height - winH) <= 16;
+
+    const upsertNode = (
+      bounds: DisplayRect,
+      role: UiElementRole,
+      parentIdx: number,
+      depth: number,
+      promoteGeometric: boolean
+    ): number => {
+      if (!bounds || bounds.width < 8 || bounds.height < 8) return -1;
+      if (IGNORED_ROLES.has(role) || role === "window") return -1;
+      if (isNearWindowRoot(bounds) || bounds.width * bounds.height >= winArea * 0.96) return -1;
+
+      const cx = bounds.x + Math.floor(bounds.width / 2);
+      const cy = bounds.y + Math.floor(bounds.height / 2);
+      const gx = Math.floor((cx - this.originX) / CELL_SIZE);
+      const gy = Math.floor((cy - this.originY) / CELL_SIZE);
+      if (gx < 0 || gx >= this.gridW || gy < 0 || gy >= this.gridH) return -1;
+
+      const bucket = this.cells[gy * this.gridW + gx];
+      if (bucket) {
+        for (let i = 0; i < bucket.length; i++) {
+          const exIdx = bucket[i];
+          const ex = this.nodes[exIdx];
+          if (ex.windowIdx !== topWin.origIdx) continue;
+          const eb = ex.bounds;
+          if (
+            Math.abs(eb.x - bounds.x) <= 4 &&
+            Math.abs(eb.y - bounds.y) <= 4 &&
+            Math.abs(eb.width - bounds.width) <= 6 &&
+            Math.abs(eb.height - bounds.height) <= 6
+          ) {
+            if (promoteGeometric && !this.geometricItemSet.has(exIdx)) {
+              this.geometricItemSet.add(exIdx);
+              changedCount++;
+            }
+            if (parentIdx >= 0 && ex.parentIdx < 0 && parentIdx !== exIdx) {
+              ex.parentIdx = parentIdx;
+            }
+            return exIdx;
+          }
+        }
+      }
+
+      const newIdx = this.nodes.length;
+      const newNode: UiTreeNode = {
+        id: newIdx,
+        bounds,
+        role,
+        depth,
+        parentIdx,
+        windowIdx: topWin.origIdx,
+      };
+      this.nodes.push(newNode);
+      this.indexNodeIntoGrid(newIdx, newNode);
+      if (promoteGeometric) {
+        this.geometricItemSet.add(newIdx);
+      }
+      changedCount++;
+      return newIdx;
+    };
+
+    const siblings = elem.siblings ?? [];
+    const ancestors = elem.ancestors ?? [];
+    const hasSiblingGroup = siblings.length >= 1;
+    const siblingDepthOffset = hasSiblingGroup ? siblings[0].depthOffset : 0;
+
+    // 1. 自顶向下写入祖先链（depthOffset 从最外层 -N 到最近父级 -1）
+    const sortedAncestors = [...ancestors].sort((a, b) => a.depthOffset - b.depthOffset);
+    const ancestorIdxByOffset = new Map<number, number>();
+    let prevParentIdx = -1;
+    for (let i = 0; i < sortedAncestors.length; i++) {
+      const anc = sortedAncestors[i];
+      const role = ((anc.role as UiElementRole) || "group") as UiElementRole;
+      // 若宿主上溯到 depthOffset === siblingDepthOffset（-1 或 -2）命中列表行，该祖先本身就是当前列表行！
+      const isCurrentListRow =
+        hasSiblingGroup &&
+        siblingDepthOffset < 0 &&
+        anc.depthOffset === siblingDepthOffset &&
+        anc.bounds.width >= 48 &&
+        anc.bounds.height >= 18 &&
+        anc.bounds.height <= 220;
+      const idx = upsertNode(anc.bounds, role, prevParentIdx, 10 + i, isCurrentListRow);
+      if (idx >= 0) {
+        ancestorIdxByOffset.set(anc.depthOffset, idx);
+        prevParentIdx = idx;
+      }
+    }
+
+    // 2. 批量写入所有可见兄弟行，全部挂在同一父容器下并标记为语义列表项
+    if (hasSiblingGroup) {
+      const sharedParentIdx = ancestorIdxByOffset.get(siblingDepthOffset - 1) ?? prevParentIdx;
+      const baseDepth = sharedParentIdx >= 0 ? this.nodes[sharedParentIdx].depth + 1 : 16;
+      for (let i = 0; i < siblings.length; i++) {
+        const sib = siblings[i];
+        const role = ((sib.role as UiElementRole) || "listItem") as UiElementRole;
+        const looksLikeRowItem =
+          sib.bounds.width >= 48 && sib.bounds.height >= 18 && sib.bounds.height <= 220;
+        upsertNode(sib.bounds, role, sharedParentIdx, baseDepth, looksLikeRowItem);
+      }
+    }
+
+    // 3. 写入命中点自身（elem.bounds）
+    if (elem.bounds && elem.bounds.width >= 8 && elem.bounds.height >= 8) {
+      const leafParentIdx = ancestorIdxByOffset.get(-1) ?? prevParentIdx;
+      const leafDepth = leafParentIdx >= 0 ? this.nodes[leafParentIdx].depth + 1 : 18;
+      if (hasSiblingGroup && siblingDepthOffset === 0) {
+        // 命中点本身就是列表行（例如指针落在右侧留白处）
+        const rowRole = ((siblings[0]?.role as UiElementRole) || "listItem") as UiElementRole;
+        const looksLikeRowItem =
+          elem.bounds.width >= 48 && elem.bounds.height >= 18 && elem.bounds.height <= 220;
+        upsertNode(elem.bounds, rowRole, leafParentIdx, leafDepth, looksLikeRowItem);
+      } else if (hasSiblingGroup && siblingDepthOffset < 0) {
+        // 命中点是列表行内部的叶子元素（如文字 span 或图标）
+        const isTextLike = elem.bounds.height <= 44 && elem.bounds.width >= elem.bounds.height;
+        upsertNode(elem.bounds, isTextLike ? "text" : "custom", leafParentIdx, leafDepth, false);
+      } else {
+        const looksLikeRowItem =
+          elem.bounds.width >= 48 && elem.bounds.height >= 18 && elem.bounds.height <= 180;
+        upsertNode(elem.bounds, looksLikeRowItem ? "listItem" : "custom", leafParentIdx, leafDepth, looksLikeRowItem);
+      }
+    }
+
+    return changedCount;
+  }
+
+  /**
+   * 列表行缝兄弟项吸附：当指针划过 2~12px 行间缝隙落空时，
+   * 在周围 3×3 空间网格内查找同窗口、同父容器（或同类语义项）的最近兄弟项。
+   */
+  findNearestSiblingItem(
+    absX: number,
+    absY: number,
+    parentIdx: number,
+    windowIdx: number,
+    maxGapPx = 14
+  ): UiTreeHit | null {
+    const gxCenter = Math.floor((absX - this.originX) / CELL_SIZE);
+    const gyCenter = Math.floor((absY - this.originY) / CELL_SIZE);
+    if (gxCenter < 0 || gxCenter >= this.gridW || gyCenter < 0 || gyCenter >= this.gridH) {
+      return null;
+    }
+
+    const seen = new Set<number>();
+    let bestNodeIdx = -1;
+    let bestDist = maxGapPx + 0.01;
+
+    const gy0 = Math.max(0, gyCenter - 1);
+    const gy1 = Math.min(this.gridH - 1, gyCenter + 1);
+    const gx0 = Math.max(0, gxCenter - 1);
+    const gx1 = Math.min(this.gridW - 1, gxCenter + 1);
+
+    for (let gy = gy0; gy <= gy1; gy++) {
+      const row = gy * this.gridW;
+      for (let gx = gx0; gx <= gx1; gx++) {
+        const bucket = this.cells[row + gx];
+        if (!bucket) continue;
+        for (let i = 0; i < bucket.length; i++) {
+          const idx = bucket[i];
+          if (seen.has(idx)) continue;
+          seen.add(idx);
+          const node = this.nodes[idx];
+          if (node.windowIdx !== windowIdx) continue;
+          const tier = this.getNodeSemanticTier(idx);
+          if (tier !== 2) continue;
+          if (parentIdx >= 0 && node.parentIdx !== parentIdx) continue;
+          const d = distPointToDisplayRect(absX, absY, node.bounds);
+          if (d < bestDist) {
+            bestDist = d;
+            bestNodeIdx = idx;
+          }
+        }
+      }
+    }
+
+    if (bestNodeIdx < 0) return null;
+    const bestNode = this.nodes[bestNodeIdx];
+    return {
+      bounds: bestNode.bounds,
+      role: bestNode.role,
+      label: this.getNodeDisplayLabel(bestNodeIdx),
+      depth: bestNode.depth,
+      isWindowRoot: bestNode.parentIdx < 0 || bestNode.role === "window",
+      parentIdx: bestNode.parentIdx,
+      windowIdx: bestNode.windowIdx,
+      semanticTier: this.getNodeSemanticTier(bestNodeIdx),
+    };
+  }
+
+  /**
    * O(1) 实时查询 (absX, absY) 处经过 Z-Order 遮挡过滤的完整 UIA 控件层级链（按面积升序返回）
    */
-  queryAt(absX: number, absY: number): { topWindow: DesktopWindowInfo | null; hits: UiTreeHit[] } {
+  queryAt(absX: number, absY: number): { topWindow: DesktopWindowInfo | null; topWindowOrigIdx: number; hits: UiTreeHit[] } {
     const topWin = this.findTopWindowAt(absX, absY);
     if (!topWin) {
-      return { topWindow: null, hits: [] };
+      return { topWindow: null, topWindowOrigIdx: -1, hits: [] };
     }
 
     const gx = Math.floor((absX - this.originX) / CELL_SIZE);
     const gy = Math.floor((absY - this.originY) / CELL_SIZE);
     if (gx < 0 || gx >= this.gridW || gy < 0 || gy >= this.gridH) {
-      return { topWindow: topWin.info, hits: [] };
+      return { topWindow: topWin.info, topWindowOrigIdx: topWin.origIdx, hits: [] };
     }
 
     const bucket = this.cells[gy * this.gridW + gx];
     if (!bucket || bucket.length === 0) {
-      return { topWindow: topWin.info, hits: [] };
+      return { topWindow: topWin.info, topWindowOrigIdx: topWin.origIdx, hits: [] };
     }
 
     // 1. 收集所有命中且属于最前窗口（topWin.origIdx）的节点（天然实现 Z-Order 遮挡裁剪）
@@ -243,47 +633,68 @@ export class UiTreeSpatialIndex {
       }
     }
 
-    // 3. 排序（面积升序，同面积优先深层语义节点）并去重近乎重合的包装容器
-    const matched: UiTreeNode[] = [];
-    for (const idx of hitIdxSet) {
-      matched.push(this.nodes[idx]);
-    }
-    matched.sort((a, b) => {
+    // 3. 排序（面积升序，同面积优先语义层级更高、更深层的节点）并去重近乎重合的包装容器
+    const matchedIdx = Array.from(hitIdxSet);
+    matchedIdx.sort((ia, ib) => {
+      const a = this.nodes[ia];
+      const b = this.nodes[ib];
       const areaA = a.bounds.width * a.bounds.height;
       const areaB = b.bounds.width * b.bounds.height;
       if (areaA !== areaB) return areaA - areaB;
+      const tierDiff = this.getNodeSemanticTier(ib) - this.getNodeSemanticTier(ia);
+      if (tierDiff !== 0) return tierDiff;
       return b.depth - a.depth;
     });
 
     const hits: UiTreeHit[] = [];
-    for (const node of matched) {
+    for (const idx of matchedIdx) {
+      const node = this.nodes[idx];
       const b = node.bounds;
       // 跳过纯滚动条覆盖整个边缘时误抢最小层级的干扰（保留其他控件）
       if (node.role === "scrollBar" && hits.length > 0) continue;
 
-      let dup = false;
-      for (const ex of hits) {
+      const tier = this.getNodeSemanticTier(idx);
+      const label = this.getNodeDisplayLabel(idx);
+      let dupIdx = -1;
+      for (let i = 0; i < hits.length; i++) {
+        const ex = hits[i];
         if (
           Math.abs(ex.bounds.x - b.x) <= 6 &&
           Math.abs(ex.bounds.y - b.y) <= 6 &&
           Math.abs(ex.bounds.width - b.width) <= 8 &&
           Math.abs(ex.bounds.height - b.height) <= 8
         ) {
-          dup = true;
+          dupIdx = i;
           break;
         }
       }
-      if (!dup) {
+      if (dupIdx >= 0) {
+        if (tier > hits[dupIdx].semanticTier) {
+          hits[dupIdx] = {
+            bounds: b,
+            role: node.role,
+            label,
+            depth: node.depth,
+            isWindowRoot: node.parentIdx < 0 || node.role === "window",
+            parentIdx: node.parentIdx,
+            windowIdx: node.windowIdx,
+            semanticTier: tier,
+          };
+        }
+      } else {
         hits.push({
           bounds: b,
           role: node.role,
-          label: roleToChineseLabel(node.role),
+          label,
           depth: node.depth,
           isWindowRoot: node.parentIdx < 0 || node.role === "window",
+          parentIdx: node.parentIdx,
+          windowIdx: node.windowIdx,
+          semanticTier: tier,
         });
       }
     }
 
-    return { topWindow: topWin.info, hits };
+    return { topWindow: topWin.info, topWindowOrigIdx: topWin.origIdx, hits };
   }
 }
