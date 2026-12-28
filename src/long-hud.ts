@@ -2,7 +2,9 @@ import {
   getLukit,
   syncTheme,
   loadSettings,
+  arrayBufferToBase64,
   buildTimestampName,
+  getSelfLabel as getWindowSelfLabel,
   canvasToPngBase64,
   notifyUser,
   type PluginSettings,
@@ -32,7 +34,7 @@ interface AbsRect {
 }
 
 function getSelfLabel(): string | undefined {
-  return lukit.getWindowContext().label || undefined;
+  return getWindowSelfLabel(lukit);
 }
 
 function parseLaunchParams(): {
@@ -60,15 +62,6 @@ function parseLaunchParams(): {
   };
 }
 
-function uint8ToBase64(bytes: Uint8Array): string {
-  let binary = "";
-  const chunk = 0x8000;
-  for (let i = 0; i < bytes.length; i += chunk) {
-    const sub = bytes.subarray(i, Math.min(i + chunk, bytes.length));
-    binary += String.fromCharCode(...sub);
-  }
-  return btoa(binary);
-}
 
 let hudMode: "long" | "gif" = "long";
 let settings: PluginSettings;
@@ -1112,7 +1105,7 @@ async function finishGifRecording(action: "copy" | "save" | "save-mp4"): Promise
           updateGifHudUi();
         }
       );
-      const b64 = uint8ToBase64(mp4Bytes);
+      const b64 = arrayBufferToBase64(mp4Bytes);
       const fileName = buildTimestampName(`${settings.filePrefix}_Video`, "mp4");
       const sizeText = `${gifFrames.length} 帧 · ${(mp4Bytes.byteLength / 1024).toFixed(1)} KB`;
       const saved = await lukit.dialog.saveFile({
@@ -1128,7 +1121,7 @@ async function finishGifRecording(action: "copy" | "save" | "save-mp4"): Promise
     }
 
     const gifBytes = await wasmEncodeGif(gifWidth, gifHeight, gifFrames);
-    const b64 = uint8ToBase64(gifBytes);
+    const b64 = arrayBufferToBase64(gifBytes);
     const fileName = buildTimestampName(`${settings.filePrefix}_GIF`, "gif");
     const sizeText = `${gifFrames.length} 帧 · ${(gifBytes.byteLength / 1024).toFixed(1)} KB`;
 

@@ -65,6 +65,10 @@ export interface CaptureSessionPayload {
 
 let cachedClient: LukitClient | null = null;
 
+export function getSelfLabel(lukit: LukitClient): string | undefined {
+  return lukit.getWindowContext().label || undefined;
+}
+
 export function getLukit(opts?: { bindEscapeKey?: boolean }): LukitClient {
   if (!cachedClient) {
     cachedClient = createLukitClient({

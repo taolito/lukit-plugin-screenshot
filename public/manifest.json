@@ -1,7 +1,7 @@
 {
   "id": "screenshot",
   "name": "截图",
-  "version": "0.1.48",
+  "version": "0.1.49",
   "description": "对标 PixPin 的专业级截图与贴图工具：智能窗口与 UI 控件吸附、取色放大镜、Rust WASM 马赛克/模糊标注、多窗口置顶贴图、离线 OCR 识字、滚动长截图与 GIF 录屏。",
   "author": "taolito",
   "icon": "icon.svg",
