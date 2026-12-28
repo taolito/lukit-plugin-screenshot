@@ -3,18 +3,25 @@ import {
   syncTheme,
   loadSettings,
   buildTimestampName,
-  notifyUser,
   smartOcrRecognize,
   renderTextToImageDataUrl,
   openPinWindowFromDataUrl,
+  extractPinInstanceId,
   loadPinRuntimeState,
   savePinRuntimeState,
+  setPluginWindowPinned,
 } from "./sdk";
 import { wasmRotate90Cw, wasmFlipHorizontal } from "./wasm-bridge";
 
 const lukit = getLukit({ bindEscapeKey: false });
+const PIN_GLOW_PAD_CSS = 14;
+
 function getSelfLabel(): string | undefined {
   return lukit.getWindowContext().label || undefined;
+}
+
+function getGlowPadPhys(): number {
+  return Math.round(PIN_GLOW_PAD_CSS * (window.devicePixelRatio || 1));
 }
 
 interface PinState {
@@ -62,9 +69,7 @@ function parseEntryParams(): URLSearchParams {
 }
 
 function extractKeyFromLabel(label?: string | null): string {
-  if (!label) return "";
-  const idx = label.indexOf("pin-");
-  return idx >= 0 ? label.slice(idx) : "";
+  return extractPinInstanceId(label) ?? "";
 }
 
 async function imageToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
@@ -107,8 +112,9 @@ function updateImageElement(): void {
 async function applyZoom(nextZoom: number): Promise<void> {
   const clamped = Math.min(5, Math.max(0.2, Math.round(nextZoom * 20) / 20));
   state.zoom = clamped;
-  const targetW = Math.max(24, Math.round(state.naturalWidth * state.zoom));
-  const targetH = Math.max(24, Math.round(state.naturalHeight * state.zoom));
+  const padPhys = getGlowPadPhys();
+  const targetW = Math.max(24, Math.round(state.naturalWidth * state.zoom)) + padPhys * 2;
+  const targetH = Math.max(24, Math.round(state.naturalHeight * state.zoom)) + padPhys * 2;
   try {
     await lukit.window.setBounds({
       label: getSelfLabel(),
@@ -319,16 +325,10 @@ async function openContextMenu(): Promise<void> {
     else if (id === "op-45") await applyOpacity(0.45);
     else if (id === "ghost") {
       state.ignoreCursor = !state.ignoreCursor;
+      await setPluginWindowPinned(lukit, getSelfLabel(), true);
       await lukit.window.setIgnoreCursorEvents(state.ignoreCursor, getSelfLabel());
       await syncSelfPassthroughRuntime(state.ignoreCursor);
-      await notifyUser(
-        lukit,
-        "贴图穿透模式",
-        state.ignoreCursor
-          ? "已开启鼠标穿透（可在设置页绑定「切换贴图穿透」快捷键一键恢复）"
-          : "已关闭鼠标穿透",
-        true
-      );
+      showHud(state.ignoreCursor ? "已开启鼠标穿透" : "已关闭鼠标穿透");
     } else if (id === "hide") {
       await hidePin();
     } else if (id === "close") {
@@ -357,18 +357,20 @@ async function init(): Promise<void> {
   state.naturalWidth = initW;
   state.naturalHeight = initH;
 
-  // Snap to exact 1:1 physical pixels on any monitor/DPI and keep above Windows taskbar
+  // Snap to exact 1:1 physical pixels on any monitor/DPI (offsetting by transparent glow halo so image stays pixel-aligned)
   try {
     const selfLabel = getSelfLabel();
+    const padPhys = getGlowPadPhys();
     await lukit.window.setBounds({
       label: selfLabel,
-      ...(initX !== undefined && Number.isFinite(initX) ? { x: initX } : {}),
-      ...(initY !== undefined && Number.isFinite(initY) ? { y: initY } : {}),
-      width: Math.max(24, initW),
-      height: Math.max(24, initH),
+      ...(initX !== undefined && Number.isFinite(initX) ? { x: initX - padPhys } : {}),
+      ...(initY !== undefined && Number.isFinite(initY) ? { y: initY - padPhys } : {}),
+      width: Math.max(24, initW) + padPhys * 2,
+      height: Math.max(24, initH) + padPhys * 2,
       unit: "physical",
     });
     await lukit.window.setAlwaysOnTop(true, { label: selfLabel, aboveTaskbar: true }).catch(() => {});
+    await setPluginWindowPinned(lukit, selfLabel, true);
   } catch {
     // ignore
   }
@@ -383,18 +385,32 @@ async function init(): Promise<void> {
   }
 
   root.innerHTML = `
-    <img id="pin-img" class="pin-image" src="${state.dataUrl}" alt="贴图" />
-    <div id="pin-ocr-layer" class="pin-ocr-layer"></div>
+    <div class="pin-frame">
+      <img id="pin-img" class="pin-image" src="${state.dataUrl}" alt="贴图" />
+      <div id="pin-ocr-layer" class="pin-ocr-layer"></div>
+    </div>
     <div id="pin-hud" class="pin-hud"></div>
   `;
 
   const imgEl = document.getElementById("pin-img") as HTMLImageElement | null;
   if (imgEl) {
     imgEl.onload = () => {
-      if (imgEl.naturalWidth > 0) state.naturalWidth = imgEl.naturalWidth;
-      if (imgEl.naturalHeight > 0) state.naturalHeight = imgEl.naturalHeight;
+      if (imgEl.naturalWidth > 0 && imgEl.naturalHeight > 0) {
+        const initRatio = initW > 0 ? initW / imgEl.naturalWidth : 1;
+        state.naturalWidth = imgEl.naturalWidth;
+        state.naturalHeight = imgEl.naturalHeight;
+        if (Number.isFinite(initRatio) && initRatio >= 0.2 && initRatio <= 5) {
+          state.zoom = Math.round(initRatio * 20) / 20;
+        }
+      }
     };
   }
+
+  lukit.onLifecycle((ev) => {
+    if (ev.state === "shown") {
+      void setPluginWindowPinned(lukit, getSelfLabel(), true);
+    }
+  });
 
   lukit.onWindowMessage((ev) => {
     const payload = ev?.payload as { type?: string; ignoreCursor?: boolean } | null;

@@ -8,7 +8,10 @@ import {
   type PluginSettings,
 } from "./sdk";
 
-const lukit = getLukit({ bindEscapeKey: false });
+import type { LukitClient } from "@taolito/lukit-plugin-sdk";
+
+let lukit: LukitClient = getLukit({ bindEscapeKey: false });
+let mountedRootEl: HTMLElement | null = null;
 
 const SHORTCUT_ITEMS: Array<{
   code: string;
@@ -17,12 +20,13 @@ const SHORTCUT_ITEMS: Array<{
   openMode: "window" | "main";
 }> = [
   { code: "capture", label: "截图", placeholder: "Alt+A", openMode: "window" },
-  { code: "pin-clipboard", label: "剪贴板贴图", placeholder: "Alt+T", openMode: "main" },
+  { code: "pin-clipboard", label: "剪贴板贴图", placeholder: "Alt+T", openMode: "window" },
+  { code: "pin-selected-text", label: "选中文字贴图", placeholder: "Alt+Shift+T", openMode: "window" },
   { code: "ocr", label: "截图识字 (OCR)", placeholder: "Alt+O", openMode: "window" },
   { code: "long-capture", label: "滚动长截图", placeholder: "Alt+L", openMode: "window" },
   { code: "gif-record", label: "录制", placeholder: "Alt+G", openMode: "window" },
-  { code: "pin-toggle-passthrough", label: "切换贴图穿透", placeholder: "Alt+Shift+P", openMode: "main" },
-  { code: "pin-toggle-visibility", label: "隐藏/显示全部贴图", placeholder: "Alt+Shift+H", openMode: "main" },
+  { code: "pin-toggle-passthrough", label: "切换贴图穿透", placeholder: "Alt+Shift+P", openMode: "window" },
+  { code: "pin-toggle-visibility", label: "隐藏/显示全部贴图", placeholder: "Alt+Shift+H", openMode: "window" },
 ];
 
 const MODIFIER_CODES = new Set([
@@ -120,7 +124,6 @@ async function bindShortcut(code: string, label: string, shortcut: string): Prom
       featureCode: code,
       openMode: itemMeta?.openMode ?? "window",
     } as Parameters<typeof lukit.shortcuts.bind>[0]);
-    await notifyUser(lukit, "快捷键已绑定", `${label} → ${shortcut}`, true);
   } catch (err) {
     await notifyUser(
       lukit,
@@ -135,7 +138,7 @@ async function bindShortcut(code: string, label: string, shortcut: string): Prom
 
 async function render(): Promise<void> {
   stopActiveRecorder();
-  const root = document.getElementById("settings-root");
+  const root = mountedRootEl ?? document.getElementById("settings-root");
   if (!root) return;
   const prevScrollTop = document.scrollingElement?.scrollTop ?? window.scrollY ?? 0;
   const isStandalone = lukit.getWindowContext().standalone;
@@ -479,9 +482,22 @@ async function render(): Promise<void> {
   }
 }
 
-async function init(): Promise<void> {
+export function isSettingsRecordingShortcut(): boolean {
+  return activeRecorderCleanup !== null;
+}
+
+export async function mountSettingsView(
+  lukitClient: LukitClient,
+  rootEl: HTMLElement
+): Promise<void> {
+  lukit = lukitClient;
+  mountedRootEl = rootEl;
   await syncTheme(lukit);
   await render();
 }
 
-void init();
+// 仅在独立打开 settings.html（存在 #settings-root）时自动挂载
+const standaloneRoot = document.getElementById("settings-root");
+if (standaloneRoot) {
+  void mountSettingsView(lukit, standaloneRoot);
+}

@@ -642,9 +642,9 @@ export function renderTextToImageDataUrl(rawText: string): {
   const lineHeight = 23;
   const padX = 20;
   const padY = 16;
-  const maxContentW = 560;
+  const maxContentW = 680;
   const minContentW = 160;
-  const maxLines = 42;
+  const maxLines = 220;
   const font = `500 ${fontSize}px "Segoe UI Variable", "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif`;
 
   const measureCanvas = document.createElement("canvas");
@@ -677,6 +677,11 @@ export function renderTextToImageDataUrl(rawText: string): {
       wrapped.push(line);
       maxMeasuredW = Math.max(maxMeasuredW, mctx.measureText(line).width);
     }
+  }
+  const totalParas = text.split("\n").length;
+  if (wrapped.length >= maxLines && totalParas > maxLines) {
+    wrapped[wrapped.length - 1] = `…（内容较长，已显示前 ${maxLines} 行）`;
+    maxMeasuredW = Math.max(maxMeasuredW, mctx.measureText(wrapped[wrapped.length - 1]).width);
   }
   if (wrapped.length === 0) {
     wrapped.push(" ");
@@ -725,6 +730,35 @@ export function renderTextToImageDataUrl(rawText: string): {
   };
 }
 
+export async function setPluginWindowPinned(
+  lukit: LukitClient,
+  label: string | undefined,
+  pinned = true
+): Promise<void> {
+  try {
+    const winApi = lukit.window as unknown as {
+      setPinned?: (opts: { target: "plugin"; label?: string; pinned: boolean }) => Promise<unknown>;
+    };
+    const payload = {
+      target: "plugin" as const,
+      ...(label ? { label } : {}),
+      pinned,
+    };
+    if (typeof winApi.setPinned === "function") {
+      await winApi.setPinned(payload);
+      return;
+    }
+    const w = window as unknown as {
+      __lukitNativeInvoke?: (action: string, payload?: Record<string, unknown>) => Promise<unknown>;
+    };
+    if (typeof w.__lukitNativeInvoke === "function") {
+      await w.__lukitNativeInvoke("window.setPinned", payload);
+    }
+  } catch {
+    // ignore
+  }
+}
+
 export async function openPinWindowFromDataUrl(
   lukit: LukitClient,
   dataUrl: string,
@@ -736,8 +770,11 @@ export async function openPinWindowFromDataUrl(
 
   const cursorInfo = await lukit.screen.getCursor().catch(() => ({ cursor: null }));
   const sf = window.devicePixelRatio || 1;
-  const physW = Math.max(120, Math.min(Math.round(width * sf), 1400));
-  const physH = Math.max(60, Math.min(Math.round(height * sf), 960));
+  const rawW = Math.max(120, Math.round(width * sf));
+  const rawH = Math.max(60, Math.round(height * sf));
+  const fitScale = Math.min(1, 1400 / rawW, 960 / rawH);
+  const physW = Math.max(60, Math.round(rawW * fitScale));
+  const physH = Math.max(40, Math.round(rawH * fitScale));
   const cx = cursorInfo.cursor ? Math.round(cursorInfo.cursor.x - physW / 2) : undefined;
   const cy = cursorInfo.cursor ? Math.round(cursorInfo.cursor.y - physH / 2) : undefined;
   const hashParams = new URLSearchParams({
@@ -747,7 +784,7 @@ export async function openPinWindowFromDataUrl(
     ...(cx !== undefined && cy !== undefined ? { x: String(cx), y: String(cy) } : {}),
   });
 
-  await lukit.window.open({
+  const opened = await lukit.window.open({
     pageId: "pin",
     instanceId: blobKey,
     entry: `pin.html#${hashParams.toString()}`,
@@ -757,11 +794,15 @@ export async function openPinWindowFromDataUrl(
     alwaysOnTop: true,
     resizable: true,
     excludeFromCapture: true,
+    hideOnBlur: false,
     focus: true,
     hideMainWindow: false,
     reusable: false,
     performanceProfile: "balanced",
   });
+  if (opened?.label) {
+    await setPluginWindowPinned(lukit, opened.label, true);
+  }
 }
 
 /** 异步 PNG 编码（使用 canvas.toBlob 在 Chromium 后台线程压缩，0ms 阻塞 UI 主线程） */
@@ -804,8 +845,8 @@ const PIN_RUNTIME_STATE_KEY = "pin-runtime-state";
 
 export function extractPinInstanceId(label?: string | null): string | null {
   if (!label) return null;
-  const idx = label.indexOf("pin-");
-  return idx >= 0 ? label.slice(idx) : null;
+  const m = label.match(/(pin-\d+-[a-z0-9]+)$/i);
+  return m ? m[1] : null;
 }
 
 export async function loadPinRuntimeState(lukit: LukitClient): Promise<PinRuntimeState> {
