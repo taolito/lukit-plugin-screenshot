@@ -7,6 +7,7 @@ import type {
 import type { CaptureSessionPayload, PluginSettings } from "../sdk";
 import {
   getRoleSemanticTier,
+  isCompactAtomicLeaf,
   normalizeUiRole,
   roleToChineseLabel,
   type UiTreeSpatialIndex,
@@ -18,18 +19,6 @@ import {
   type ProbedElementRectInfo,
 } from "../ui-probe";
 
-/** 鼠标落到 text 叶子时允许按需回溯的父级交互/列表项角色（含 50005 hyperlink 与 listItem） */
-const TEXT_PARENT_BACKTRACK_ROLES = new Set<string>([
-  "hyperlink",
-  "listItem",
-  "treeItem",
-  "dataItem",
-  "menuItem",
-  "tabItem",
-  "button",
-  "splitButton",
-  "headerItem",
-]);
 import {
   VISUAL_KIND_EDGE,
   VISUAL_KIND_FLOOD,
@@ -400,20 +389,26 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       }
     }
 
-    // 3. WASM visual fusion (full fallback or lightweight in-row TEXT_LINE detection)
-    const hasDirectUiaText = candidates.some(
-      (c) => c.source === "uia" && c.role === "text"
-    );
+    // 3. WASM visual fusion (full fallback or in-row sub-element detection for text/paragraphs/avatars/icons)
     const smallestUiaRow = hasSemanticUiaItem
       ? candidates
           .filter((c) => c.source === "uia" && c.semanticTier === 2)
           .sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h)[0] ?? null
       : null;
-    const textOnlyInRowMode = Boolean(hasSemanticUiaItem && !hasDirectUiaText && smallestUiaRow);
+    const uiaRowArea = smallestUiaRow ? smallestUiaRow.rect.w * smallestUiaRow.rect.h : Infinity;
+    // 若 UIA 已有明显小于当前行的紧凑文字/图片叶子（< 行面积 72%），直接复用 UIA；
+    // 否则（如微信 Kids=0 的 ListItem 或满宽文字 DOM）启用行内 WASM 视觉下钻，精确定位文字行/文本块/头像图标。
+    const hasTightUiaSubLeaf = candidates.some(
+      (c) =>
+        c.source === "uia" &&
+        (c.role === "text" || c.role === "image") &&
+        c.rect.w * c.rect.h < uiaRowArea * 0.72
+    );
+    const subItemInRowMode = Boolean(hasSemanticUiaItem && !hasTightUiaSubLeaf && smallestUiaRow);
 
     let waitingForWorker = false;
-    if (settings.smartSnapElements && ctx.isWasmRegionReady() && (!hasSemanticUiaItem || textOnlyInRowMode)) {
-      const queryBoundCss = textOnlyInRowMode && smallestUiaRow ? smallestUiaRow.rect : searchBoundCss;
+    if (settings.smartSnapElements && ctx.isWasmRegionReady() && (!hasSemanticUiaItem || subItemInRowMode)) {
+      const queryBoundCss = subItemInRowMode && smallestUiaRow ? smallestUiaRow.rect : searchBoundCss;
       const queryBoundPhys = ctx.rectCssToPhys(queryBoundCss);
       if (!skipAsyncVisual) {
         scheduleVisualRegionQuery(cssX, cssY, phys.x, phys.y, queryBoundPhys, preserveLevel);
@@ -423,10 +418,9 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       if (cacheFresh) {
         const sx = ctx.scaleX();
         const sy = ctx.scaleY();
-        const rowArea = smallestUiaRow ? smallestUiaRow.rect.w * smallestUiaRow.rect.h : Infinity;
+        const rowArea = uiaRowArea;
         for (let i = 0; i < cachedVisualRects.length; i++) {
           const vr = cachedVisualRects[i];
-          if (textOnlyInRowMode && vr.kind !== VISUAL_KIND_TEXT_LINE) continue;
           const cssRect: Rect = {
             x: vr.x / sx,
             y: vr.y / sy,
@@ -435,7 +429,29 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
           };
           const clamped = clampRectToBounds(cssRect, queryBoundCss);
           if (clamped && pointInRect(clamped, cssX, cssY)) {
-            if (textOnlyInRowMode && clamped.w * clamped.h >= rowArea * 0.88) continue;
+            if (subItemInRowMode) {
+              const areaRatio = (clamped.w * clamped.h) / Math.max(1, rowArea);
+              if (vr.kind === VISUAL_KIND_TEXT_LINE) {
+                if (areaRatio >= 0.85) continue;
+              } else if (vr.kind === VISUAL_KIND_TEXT_BLOCK) {
+                if (areaRatio >= 0.78) continue;
+              } else if (vr.kind === VISUAL_KIND_ICON) {
+                if (areaRatio >= 0.65 || clamped.w > 140 || clamped.h > 140) continue;
+              } else {
+                // 允许行内紧凑头像/徽章（如微信 200% DPI 下的 88×88 头像常归类为 EDGE/FLOOD）
+                const aspect = Math.max(clamped.w, clamped.h) / Math.max(1, Math.min(clamped.w, clamped.h));
+                if (
+                  areaRatio >= 0.55 ||
+                  clamped.w < 14 ||
+                  clamped.h < 14 ||
+                  clamped.w > 120 ||
+                  clamped.h > 120 ||
+                  aspect > 2.2
+                ) {
+                  continue;
+                }
+              }
+            }
             const lbl =
               vr.kind === VISUAL_KIND_ICON
                 ? "图标"
@@ -450,12 +466,18 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
                         : "视觉区域";
             pushUniqueCandidate(candidates, clamped, lbl, 2, {
               source: "visual",
-              role: vr.kind === VISUAL_KIND_TEXT_LINE ? "text" : undefined,
-              semanticTier: vr.kind === VISUAL_KIND_TEXT_LINE ? 1 : 2,
+              role:
+                vr.kind === VISUAL_KIND_TEXT_LINE || vr.kind === VISUAL_KIND_TEXT_BLOCK
+                  ? "text"
+                  : vr.kind === VISUAL_KIND_ICON || subItemInRowMode
+                    ? "image"
+                    : undefined,
+              semanticTier:
+                vr.kind === VISUAL_KIND_TEXT_LINE || vr.kind === VISUAL_KIND_TEXT_BLOCK ? 1 : 2,
             });
           }
         }
-      } else if (!skipAsyncVisual && !textOnlyInRowMode) {
+      } else if (!skipAsyncVisual && !subItemInRowMode) {
         waitingForWorker = true;
       }
     }
@@ -468,13 +490,16 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
         const clamped = clampRectToBounds(ctx.rectPhysToCss(ib.x, ib.y, ib.width, ib.height), searchBoundCss);
         if (clamped && pointInRect(clamped, cssX, cssY) && clamped.w * clamped.h < mon.w * mon.h * 0.92) {
           const initRole = normalizeUiRole(probedInit.role, probedInit.controlTypeId, "custom");
-          const initTier = initRole === "custom" ? 2 : getRoleSemanticTier(initRole);
+          const initItemSized =
+            clamped.h <= 140 && clamped.w * clamped.h < mon.w * mon.h * 0.12;
+          const initTier =
+            initRole === "custom" ? (initItemSized ? 2 : 0) : getRoleSemanticTier(initRole);
           if (initTier === 2) hasSemanticUiaItem = true;
           pushUniqueCandidate(candidates, clamped, initRole === "custom" ? "UI 控件" : roleToChineseLabel(initRole), 3, {
             source: "uia",
             role: initRole,
             semanticTier: initTier,
-            liveVerified: true,
+            liveVerified: isCompactAtomicLeaf(initRole, ib.width, ib.height),
           });
         }
       }
@@ -544,37 +569,10 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       return b.priority - a.priority;
     });
 
-    // 6. PixPin 风格精确子项优先 + 落到 text 时按需回溯父级 hyperlink(50005)/listItem：
-    // - 光标命中非文本子控件（按钮、图标、图片、超链接、子卡片等）时直接选中最小子项（defaultIdx = 0）
-    // - 光标命中 text 叶子且其直接包裹在合理尺寸的父级 hyperlink / listItem / 交互项内时，默认选中该父项，
-    //   同时保留 text 叶子在 candidates[0]，滚轮向下 / Shift+Tab 仍可随时下钻选中纯文本。
-    let defaultIdx = 0;
-    const topCand = candidates[0];
-    if (topCand && topCand.role === "text") {
-      const tr = topCand.rect;
-      const textArea = Math.max(1, tr.w * tr.h);
-      const monArea = Math.max(1, mon.w * mon.h);
-      for (let i = 1; i < candidates.length; i++) {
-        const c = candidates[i];
-        if (c.source !== "uia") continue;
-        const isBacktrackParent =
-          (c.role !== undefined && TEXT_PARENT_BACKTRACK_ROLES.has(c.role)) ||
-          c.semanticTier === 2;
-        if (!isBacktrackParent) continue;
-        const pr = c.rect;
-        const enclosesText =
-          pr.x <= tr.x + 6 &&
-          pr.y <= tr.y + 6 &&
-          pr.x + pr.w >= tr.x + tr.w - 6 &&
-          pr.y + pr.h >= tr.y + tr.h - 6;
-        if (!enclosesText) continue;
-        const parentArea = pr.w * pr.h;
-        if (parentArea < monArea * 0.45 && (pr.h <= 240 || parentArea <= textArea * 14)) {
-          defaultIdx = i;
-          break;
-        }
-      }
-    }
+    // 6. 精确最内层子项优先（支持逐级缩小与放大）：
+    // - 鼠标移至列表项留白处 -> 框选列表项；移入内部文字/图标/头像/按钮 -> 自动缩小为框选该子项；
+    // - candidates 已按面积升序排列，滚轮 / Tab 可在「文字/图标 -> 列表项 -> 列表 -> 面板 -> 窗口 -> 屏幕」间逐级放大或缩小。
+    const defaultIdx = 0;
 
     if (preserveLevel && hoverSnapRect && pointInRect(hoverSnapRect, cssX, cssY)) {
       const matchIdx = candidates.findIndex((c) => rectsAlmostEqual(c.rect, hoverSnapRect));
@@ -623,9 +621,13 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
         nextRect.y <= curRect.y + 6 &&
         nextRect.x + nextRect.w >= curRect.x + curRect.w - 6 &&
         nextRect.y + nextRect.h >= curRect.y + curRect.h - 6;
-      const isRowToTextExit =
-        lockedSnapCandidate.role === "text" && nextTarget.source === "uia" && nextTarget.semanticTier === 2;
-      const isSuddenExpansion = !isRowToTextExit && nextArea > curArea * 3.0 && enclosesCurrent;
+      const isSubItemToRowExit =
+        (lockedSnapCandidate.role === "text" ||
+          lockedSnapCandidate.role === "image" ||
+          lockedSnapCandidate.role === "button") &&
+        nextTarget.source === "uia" &&
+        nextTarget.semanticTier === 2;
+      const isSuddenExpansion = !isSubItemToRowExit && nextArea > curArea * 3.0 && enclosesCurrent;
 
       if (isSuddenExpansion) {
         pendingExpansionCommit = { stack: candidates, levelIdx: defaultIdx };
@@ -681,7 +683,7 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     if (!insideCurrent) {
       userLockedLevel = false;
     }
-    if (!insideCurrent || distVisual >= 8) {
+    if (!insideCurrent || distVisual >= 3) {
       lastVisualQueryPos = { x: cssX, y: cssY };
       rebuildRegionStack(cssX, cssY, insideCurrent && userLockedLevel, isFastMove);
       if (isFastMove) {
@@ -793,7 +795,10 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
             const loadSeq = ctx.getSessionLoadSeq();
             void uiProbeHitTest(ctx.lukit, job.absX, job.absY, {
               includeAncestors: true,
+              includeSiblings: true,
               maxAncestors: 24,
+              maxSiblings: 48,
+              fallbackToUia: false,
               fallbackToLive: false,
             })
               .then((res) => {
@@ -802,7 +807,18 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
                 }
                 const curPos = ctx.getCursorPos();
                 const curIdx = ctx.getUiTreeIndex();
+                let hitIsAtomicLeaf = false;
+                let hitIsFineSemantic = false;
                 if (res?.hit && res.element) {
+                  const hitRole = normalizeUiRole(
+                    res.element.role,
+                    res.element.controlTypeId,
+                    "unknown"
+                  );
+                  const hb = res.element.bounds;
+                  hitIsAtomicLeaf = Boolean(hb && isCompactAtomicLeaf(hitRole, hb.width, hb.height));
+                  hitIsFineSemantic =
+                    getRoleSemanticTier(hitRole) === 2 || hitRole === "text";
                   if (curIdx?.hasWindows) {
                     const changed = curIdx.ingestInspectElementResult(job.absX, job.absY, res.element, false);
                     if (changed > 0) {
@@ -813,10 +829,16 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
                     rebuildRegionStack(curPos.x, curPos.y, false, true);
                   }
                 }
-                // 快照可能因深度/节点预算截断深层子项（如 Electron/Chromium/列表内按钮与图标）：
-                // 停顿 28ms 即走常驻 UIA 线程实时 ElementFromPoint 补齐最深子项并标记 liveVerified！
-                if (!pendingHitTest) {
-                  scheduleDeepInspect(28);
+                // 快照命中紧凑原子叶子时免重复 COM 往返；命中列表项/链接时适度防抖探测子按钮；
+                // 未命中或仅命中粗粒度容器（list/group/pane/document）时 16ms 内快速下钻并批量拉回同行兄弟项！
+                if (!pendingHitTest && !hitIsAtomicLeaf) {
+                  if (hitIsFineSemantic) {
+                    if (Math.hypot(curPos.x - lastInspectCursor.x, curPos.y - lastInspectCursor.y) >= 6) {
+                      scheduleDeepInspect(45);
+                    }
+                  } else {
+                    scheduleDeepInspect(16);
+                  }
                 }
               })
               .catch(() => {})
@@ -830,8 +852,12 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
           };
           pumpHitTest();
         }
-      } else {
-        scheduleDeepInspect(28);
+      } else if (
+        !lockedSnapCandidate ||
+        lockedSnapCandidate.source !== "uia" ||
+        (lockedSnapCandidate.semanticTier ?? 0) < 2
+      ) {
+        scheduleDeepInspect(20);
       }
       return;
     }

@@ -87,6 +87,33 @@ const SEMANTIC_ITEM_ROLES = new Set<string>([
 /** 细粒度子叶节点角色（鼠标落到 text 时可按需回溯父级 hyperlink/listItem，滚轮下钻仍可选中 text 本身） */
 const SUB_LEAF_ROLES = new Set<string>(["text", "progressBar"]);
 
+/** 真正无子控件的终端原子叶子角色：仅此类小控件允许写入 liveVerified 并跳过后续探测，避免容器锁死 */
+const ATOMIC_LEAF_ROLES = new Set<string>([
+  "text",
+  "image",
+  "checkbox",
+  "radio",
+  "slider",
+  "spinner",
+  "edit",
+  "progressBar",
+]);
+
+/** 判断命中控件是否为可安全免重复探测的紧凑原子叶子（绝不锁定列表/面板容器或含子按钮的整行列表项） */
+export function isCompactAtomicLeaf(
+  role: UiElementRole,
+  width: number,
+  height: number
+): boolean {
+  if (ATOMIC_LEAF_ROLES.has(role)) {
+    return width <= 480 && height <= 160;
+  }
+  if (role === "button" || role === "splitButton") {
+    return width <= 160 && height <= 56;
+  }
+  return false;
+}
+
 /** 获取 UIA 角色的语义层级：2=交互/列表项首选层，1=内部文字碎片层，0=结构容器层 */
 export function getRoleSemanticTier(role: UiElementRole): number {
   if (SEMANTIC_ITEM_ROLES.has(role)) return 2;
@@ -278,8 +305,8 @@ export class UiTreeSpatialIndex {
       if (n.parentIdx < 0 || !this.validWinOrigSet.has(n.windowIdx)) continue;
       if (IGNORED_ROLES.has(n.role) || n.role === "scrollBar" || n.role === "window") continue;
       const b = n.bounds;
-      // 仅对典型列表行尺寸做几何识别（宽 >= 100px，高 20~120px），避免误把小图标或文字碎片提升为列表项
-      if (!b || b.width < 100 || b.height < 20 || b.height > 120) continue;
+      // 仅对典型列表行尺寸做几何识别（宽 >= 80px，高 18~140px），避免误把小图标或整片面板提升为列表项
+      if (!b || b.width < 80 || b.height < 18 || b.height > 140) continue;
       let list = byParent.get(n.parentIdx);
       if (!list) {
         list = [];
@@ -497,6 +524,13 @@ export class UiTreeSpatialIndex {
             Math.abs(eb.width - bounds.width) <= 3 &&
             Math.abs(eb.height - bounds.height) <= 3
           ) {
+            if (
+              getRoleSemanticTier(role) > getRoleSemanticTier(ex.role) ||
+              ((ex.role === "custom" || ex.role === "unknown") && role !== "custom" && role !== "unknown")
+            ) {
+              ex.role = role;
+              changedCount++;
+            }
             if (promoteGeometric && !this.geometricItemSet.has(exIdx)) {
               this.geometricItemSet.add(exIdx);
               changedCount++;
@@ -577,24 +611,37 @@ export class UiTreeSpatialIndex {
           ? normalizedLeaf
           : undefined;
       let leafIdx = -1;
+      const elemArea = elem.bounds.width * elem.bounds.height;
+      const looksLikeRowItem =
+        elem.bounds.width >= 24 &&
+        elem.bounds.height >= 16 &&
+        elem.bounds.height <= 200 &&
+        elemArea < winArea * 0.22;
       if (hasSiblingGroup && siblingDepthOffset === 0) {
-        const rowRole = (explicitRole || (siblings[0]?.role as UiElementRole) || "listItem") as UiElementRole;
-        const looksLikeRowItem =
-          elem.bounds.width >= 24 && elem.bounds.height >= 16 && elem.bounds.height <= 240;
-        leafIdx = upsertNode(elem.bounds, rowRole, leafParentIdx, leafDepth, looksLikeRowItem);
+        const rowRole = (explicitRole || (looksLikeRowItem ? ((siblings[0]?.role as UiElementRole) || "listItem") : "custom")) as UiElementRole;
+        const promote = explicitRole ? getRoleSemanticTier(explicitRole) === 2 || looksLikeRowItem : looksLikeRowItem;
+        leafIdx = upsertNode(elem.bounds, rowRole, leafParentIdx, leafDepth, promote);
       } else if (hasSiblingGroup && siblingDepthOffset < 0) {
         const isTextLike = elem.bounds.height <= 44 && elem.bounds.width >= elem.bounds.height;
         const leafRole = (explicitRole || (isTextLike ? "text" : "button")) as UiElementRole;
         leafIdx = upsertNode(elem.bounds, leafRole, leafParentIdx, leafDepth, false);
       } else {
+        const itemSized =
+          elem.bounds.width >= 24 &&
+          elem.bounds.height >= 16 &&
+          elem.bounds.height <= 140 &&
+          elemArea < winArea * 0.12;
         const leafRole = (explicitRole ||
-          (elem.bounds.width >= 48 && elem.bounds.height >= 18 && elem.bounds.height <= 180
-            ? "listItem"
-            : "custom")) as UiElementRole;
-        const promote = explicitRole ? getRoleSemanticTier(explicitRole) === 2 : true;
+          (itemSized && elem.bounds.width >= 48 ? "listItem" : "custom")) as UiElementRole;
+        // 绝不把粗粒度容器（list/group/pane/document 或高大面板）误提升为 semanticTier=2，保留视觉与深钻兜底！
+        const promote = explicitRole ? getRoleSemanticTier(explicitRole) === 2 : itemSized;
         leafIdx = upsertNode(elem.bounds, leafRole, leafParentIdx, leafDepth, promote);
       }
-      if (isLiveProbe && leafIdx >= 0) {
+      if (
+        isLiveProbe &&
+        leafIdx >= 0 &&
+        isCompactAtomicLeaf(this.nodes[leafIdx].role, elem.bounds.width, elem.bounds.height)
+      ) {
         this.liveVerifiedSet.add(leafIdx);
       }
     }
@@ -658,7 +705,7 @@ export class UiTreeSpatialIndex {
       role: bestNode.role,
       label: this.getNodeDisplayLabel(bestNodeIdx),
       depth: bestNode.depth,
-      isWindowRoot: bestNode.parentIdx < 0 || bestNode.role === "window",
+      isWindowRoot: bestNode.role === "window" || (bestNode.parentIdx < 0 && bestNode.depth === 0),
       parentIdx: bestNode.parentIdx,
       windowIdx: bestNode.windowIdx,
       semanticTier: this.getNodeSemanticTier(bestNodeIdx),
@@ -758,7 +805,7 @@ export class UiTreeSpatialIndex {
             role: node.role,
             label,
             depth: node.depth,
-            isWindowRoot: node.parentIdx < 0 || node.role === "window",
+            isWindowRoot: node.role === "window" || (node.parentIdx < 0 && node.depth === 0),
             parentIdx: node.parentIdx,
             windowIdx: node.windowIdx,
             semanticTier: tier,
@@ -771,7 +818,7 @@ export class UiTreeSpatialIndex {
           role: node.role,
           label,
           depth: node.depth,
-          isWindowRoot: node.parentIdx < 0 || node.role === "window",
+          isWindowRoot: node.role === "window" || (node.parentIdx < 0 && node.depth === 0),
           parentIdx: node.parentIdx,
           windowIdx: node.windowIdx,
           semanticTier: tier,

@@ -44,7 +44,9 @@ export interface InspectElementWithLatestWinsOptions extends InspectElementOptio
 export interface UiProbeHitTestOptions {
   includeAncestors?: boolean;
   maxAncestors?: number;
-  /** 快照未命中或未就绪时是否自动回退到常驻 UIA 线程实时探测 */
+  /** 快照未命中或命中粗粒度容器时是否自动回退到常驻 UIA 线程实时探测 */
+  fallbackToUia?: boolean;
+  /** fallbackToUia 的兼容别名 */
   fallbackToLive?: boolean;
   includeSiblings?: boolean;
   maxSiblings?: number;
@@ -293,11 +295,13 @@ export async function uiProbeHitTest(
 ): Promise<UiProbeHitTestNormalized | null> {
   if (hostUiProbeSupported === false) return null;
   const client = lukit as LukitClientWithUiProbe;
+  const fallback = opts?.fallbackToUia ?? opts?.fallbackToLive ?? false;
   const payload: UiProbeHitTestOptions = {
     includeAncestors: true,
     maxAncestors: 24,
-    fallbackToLive: false,
     ...(opts ?? {}),
+    fallbackToUia: fallback,
+    fallbackToLive: fallback,
   };
   try {
     const raw = client.uiProbe?.hitTest
