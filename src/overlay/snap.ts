@@ -1,6 +1,35 @@
-import type { DesktopWindowInfo, LukitClient } from "@taolito/lukit-plugin-sdk";
+import type {
+  DesktopWindowInfo,
+  ElementRectInfo,
+  LukitClient,
+  UiElementRole,
+} from "@taolito/lukit-plugin-sdk";
 import type { CaptureSessionPayload, PluginSettings } from "../sdk";
-import type { UiTreeSpatialIndex } from "../ui-tree-index";
+import {
+  getRoleSemanticTier,
+  normalizeUiRole,
+  roleToChineseLabel,
+  type UiTreeSpatialIndex,
+} from "../ui-tree-index";
+import {
+  isHostUiProbeSupported,
+  uiProbeHitTest,
+  uiProbeInspectAt,
+  type ProbedElementRectInfo,
+} from "../ui-probe";
+
+/** 鼠标落到 text 叶子时允许按需回溯的父级交互/列表项角色（含 50005 hyperlink 与 listItem） */
+const TEXT_PARENT_BACKTRACK_ROLES = new Set<string>([
+  "hyperlink",
+  "listItem",
+  "treeItem",
+  "dataItem",
+  "menuItem",
+  "tabItem",
+  "button",
+  "splitButton",
+  "headerItem",
+]);
 import {
   VISUAL_KIND_EDGE,
   VISUAL_KIND_FLOOD,
@@ -28,6 +57,7 @@ export interface SmartSnapContext {
   getUiTreeIndex: () => UiTreeSpatialIndex | null;
   getWindowsList: () => DesktopWindowInfo[];
   isWasmRegionReady: () => boolean;
+  isHostUiSnapshotActive: () => boolean;
   scaleX: () => number;
   scaleY: () => number;
   cssToPhys: (x: number, y: number) => { x: number; y: number };
@@ -43,6 +73,13 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
   let hoverSnapRect: Rect | null = null;
   let hoverSnapLabel = "";
   let uiaCacheRect: Rect | null = null;
+  let initialElement: ElementRectInfo | null = null;
+
+  // P1 宿主内存空间索引（IndexedUiSnapshot）单槽 latest-wins 查询队列
+  let hitTestSeq = 0;
+  let hitTestInFlight = false;
+  let pendingHitTest: { cssX: number; cssY: number; absX: number; absY: number } | null = null;
+  let lastHitTestPos = { x: -9999, y: -9999 };
 
   let cachedVisualRects: VisualRegionRect[] = [];
   let cachedVisualPos = { x: -9999, y: -9999 };
@@ -106,6 +143,11 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     hoverSnapRect = null;
     hoverSnapLabel = "";
     uiaCacheRect = null;
+    initialElement = null;
+    hitTestSeq++;
+    hitTestInFlight = false;
+    pendingHitTest = null;
+    lastHitTestPos = { x: -9999, y: -9999 };
     cachedVisualRects = [];
     cachedVisualPos = { x: -9999, y: -9999 };
     visualQuerySeq++;
@@ -133,10 +175,11 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       parentIdx: meta?.parentIdx,
       windowIdx: meta?.windowIdx,
       semanticTier: meta?.semanticTier ?? 0,
+      liveVerified: meta?.liveVerified ?? false,
     };
     const small = rect.w <= 64 && rect.h <= 64;
-    const posTol = small ? 5 : 8;
-    const sizeTol = small ? 8 : 12;
+    const posTol = small ? 2 : 4;
+    const sizeTol = small ? 3 : 6;
     for (let i = 0; i < list.length; i++) {
       const item = list[i];
       if (
@@ -145,11 +188,16 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
         Math.abs(item.rect.w - rect.w) <= sizeTol &&
         Math.abs(item.rect.h - rect.h) <= sizeTol
       ) {
+        const mergedLive = Boolean(item.liveVerified || nextCand.liveVerified);
         const better =
           priority > item.priority ||
-          (priority === item.priority && (nextCand.semanticTier ?? 0) > (item.semanticTier ?? 0));
+          (priority === item.priority &&
+            (rect.w * rect.h < item.rect.w * item.rect.h ||
+              (nextCand.semanticTier ?? 0) > (item.semanticTier ?? 0)));
         if (better) {
-          list[i] = nextCand;
+          list[i] = { ...nextCand, liveVerified: mergedLive };
+        } else if (mergedLive && !item.liveVerified) {
+          list[i] = { ...item, liveVerified: true };
         }
         return;
       }
@@ -277,6 +325,20 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       }
     }
 
+    if (!matchedWin && initialElement?.windowBounds) {
+      const wb = initialElement.windowBounds;
+      if (
+        wb.width >= 24 &&
+        wb.height >= 24 &&
+        absX >= wb.x &&
+        absX < wb.x + wb.width &&
+        absY >= wb.y &&
+        absY < wb.y + wb.height
+      ) {
+        matchedWin = clampRectToBounds(ctx.rectPhysToCss(wb.x, wb.y, wb.width, wb.height), mon);
+      }
+    }
+
     const searchBoundCss = matchedWin ?? mon;
 
     // 2. UIA control hierarchy chain (priority 3)
@@ -296,6 +358,7 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
             parentIdx: hit.parentIdx,
             windowIdx: hit.windowIdx,
             semanticTier: hit.semanticTier,
+            liveVerified: hit.liveVerified,
           });
         }
       }
@@ -339,7 +402,7 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
 
     // 3. WASM visual fusion (full fallback or lightweight in-row TEXT_LINE detection)
     const hasDirectUiaText = candidates.some(
-      (c) => c.source === "uia" && (c.role === "text" || c.role === "hyperlink")
+      (c) => c.source === "uia" && c.role === "text"
     );
     const smallestUiaRow = hasSemanticUiaItem
       ? candidates
@@ -397,7 +460,60 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       }
     }
 
-    // 4. Legacy single-point UIA fallback
+    // 4. P0-1 零遮罩初始元素（含祖先链与兄弟列表）与单点 UIA 兜底（首帧 0 IPC 即可 Tab/滚轮切换层级）
+    if (settings.smartSnapElements && !hasSemanticUiaItem && initialElement) {
+      const probedInit = initialElement as ProbedElementRectInfo;
+      const ib = probedInit.bounds;
+      if (ib && ib.width >= 8 && ib.height >= 8) {
+        const clamped = clampRectToBounds(ctx.rectPhysToCss(ib.x, ib.y, ib.width, ib.height), searchBoundCss);
+        if (clamped && pointInRect(clamped, cssX, cssY) && clamped.w * clamped.h < mon.w * mon.h * 0.92) {
+          const initRole = normalizeUiRole(probedInit.role, probedInit.controlTypeId, "custom");
+          const initTier = initRole === "custom" ? 2 : getRoleSemanticTier(initRole);
+          if (initTier === 2) hasSemanticUiaItem = true;
+          pushUniqueCandidate(candidates, clamped, initRole === "custom" ? "UI 控件" : roleToChineseLabel(initRole), 3, {
+            source: "uia",
+            role: initRole,
+            semanticTier: initTier,
+            liveVerified: true,
+          });
+        }
+      }
+      if (probedInit.ancestors && probedInit.ancestors.length > 0) {
+        for (let i = 0; i < probedInit.ancestors.length; i++) {
+          const anc = probedInit.ancestors[i];
+          const ab = anc.bounds;
+          if (!ab || ab.width < 8 || ab.height < 8) continue;
+          const clamped = clampRectToBounds(ctx.rectPhysToCss(ab.x, ab.y, ab.width, ab.height), searchBoundCss);
+          if (clamped && pointInRect(clamped, cssX, cssY) && clamped.w * clamped.h < mon.w * mon.h * 0.94) {
+            const role = normalizeUiRole(anc.role, anc.controlTypeId, "group");
+            const tier = getRoleSemanticTier(role);
+            if (tier === 2) hasSemanticUiaItem = true;
+            pushUniqueCandidate(candidates, clamped, roleToChineseLabel(role), 3, {
+              source: "uia",
+              role,
+              semanticTier: tier,
+            });
+          }
+        }
+      }
+      if (probedInit.siblings && probedInit.siblings.length > 0) {
+        for (let i = 0; i < probedInit.siblings.length; i++) {
+          const sib = probedInit.siblings[i];
+          const sb = sib.bounds;
+          if (!sb || sb.width < 8 || sb.height < 8) continue;
+          const clamped = clampRectToBounds(ctx.rectPhysToCss(sb.x, sb.y, sb.width, sb.height), searchBoundCss);
+          if (clamped && pointInRect(clamped, cssX, cssY) && clamped.w * clamped.h < mon.w * mon.h * 0.92) {
+            const role = normalizeUiRole(sib.role, sib.controlTypeId, "listItem");
+            hasSemanticUiaItem = true;
+            pushUniqueCandidate(candidates, clamped, roleToChineseLabel(role), 3, {
+              source: "uia",
+              role,
+              semanticTier: 2,
+            });
+          }
+        }
+      }
+    }
     if (settings.smartSnapElements && !uiTreeIndex?.hasNodes && uiaCacheRect && pointInRect(uiaCacheRect, cssX, cssY)) {
       const clampedUia = clampRectToBounds(uiaCacheRect, searchBoundCss);
       if (clampedUia) {
@@ -428,15 +544,36 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       return b.priority - a.priority;
     });
 
-    // 6. PixPin-style default target: text on text, full list row on whitespace
+    // 6. PixPin 风格精确子项优先 + 落到 text 时按需回溯父级 hyperlink(50005)/listItem：
+    // - 光标命中非文本子控件（按钮、图标、图片、超链接、子卡片等）时直接选中最小子项（defaultIdx = 0）
+    // - 光标命中 text 叶子且其直接包裹在合理尺寸的父级 hyperlink / listItem / 交互项内时，默认选中该父项，
+    //   同时保留 text 叶子在 candidates[0]，滚轮向下 / Shift+Tab 仍可随时下钻选中纯文本。
     let defaultIdx = 0;
     const topCand = candidates[0];
-    const isDirectText =
-      (topCand?.source === "uia" && (topCand.role === "text" || topCand.role === "hyperlink")) ||
-      (topCand?.source === "visual" && topCand.role === "text");
-    if (hasSemanticUiaItem && !isDirectText) {
-      const semIdx = candidates.findIndex((c) => c.source === "uia" && c.semanticTier === 2);
-      if (semIdx >= 0) defaultIdx = semIdx;
+    if (topCand && topCand.role === "text") {
+      const tr = topCand.rect;
+      const textArea = Math.max(1, tr.w * tr.h);
+      const monArea = Math.max(1, mon.w * mon.h);
+      for (let i = 1; i < candidates.length; i++) {
+        const c = candidates[i];
+        if (c.source !== "uia") continue;
+        const isBacktrackParent =
+          (c.role !== undefined && TEXT_PARENT_BACKTRACK_ROLES.has(c.role)) ||
+          c.semanticTier === 2;
+        if (!isBacktrackParent) continue;
+        const pr = c.rect;
+        const enclosesText =
+          pr.x <= tr.x + 6 &&
+          pr.y <= tr.y + 6 &&
+          pr.x + pr.w >= tr.x + tr.w - 6 &&
+          pr.y + pr.h >= tr.y + tr.h - 6;
+        if (!enclosesText) continue;
+        const parentArea = pr.w * pr.h;
+        if (parentArea < monArea * 0.45 && (pr.h <= 240 || parentArea <= textArea * 14)) {
+          defaultIdx = i;
+          break;
+        }
+      }
     }
 
     if (preserveLevel && hoverSnapRect && pointInRect(hoverSnapRect, cssX, cssY)) {
@@ -553,7 +690,8 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
           settleSnapTimer = null;
           if (ctx.getPhase() === "idle") {
             const cp = ctx.getCursorPos();
-            rebuildRegionStack(cp.x, cp.y, userLockedLevel, false);
+            lastVisualQueryPos = { x: -9999, y: -9999 };
+            updateSmartSnap(cp.x, cp.y);
           }
         }, 45);
       } else if (settleSnapTimer) {
@@ -564,70 +702,142 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     if (isFastMove) return;
 
     if (!settings.smartSnapElements) return;
-    const uiTreeIndex = ctx.getUiTreeIndex();
-    const hasSnapshot = Boolean(uiTreeIndex?.hasNodes);
-    const lockedArea = lockedSnapCandidate
-      ? lockedSnapCandidate.rect.w * lockedSnapCandidate.rect.h
-      : 0;
-    const needsDeepRefinement =
-      !hasSnapshot ||
-      !lockedSnapCandidate ||
-      lockedSnapCandidate.source !== "uia" ||
-      ((lockedSnapCandidate.semanticTier ?? 0) === 0 && lockedArea > 8000);
-    if (!needsDeepRefinement) return;
+    const hostSnapActive = ctx.isHostUiSnapshotActive() && isHostUiProbeSupported();
 
-    const movedDist = Math.hypot(cssX - lastInspectCursor.x, cssY - lastInspectCursor.y);
-    const now = performance.now();
+    // 若当前落点已命中经实时 ElementFromPoint 验证过的叶子控件且仍在框内，0ms 直接复用，无需重复探测
+    const isAlreadyLiveLeaf = Boolean(
+      lockedSnapCandidate &&
+        lockedSnapCandidate.source === "uia" &&
+        lockedSnapCandidate.liveVerified &&
+        pointInRect(lockedSnapCandidate.rect, cssX, cssY)
+    );
+    if (isAlreadyLiveLeaf) return;
 
-    const runInspect = () => {
-      if (ctx.getPhase() !== "idle") return;
-      const cp = ctx.getCursorPos();
-      lastInspectAt = performance.now();
-      lastInspectCursor = { x: cp.x, y: cp.y };
-      const seq = ++inspectSeq;
-      const p = ctx.cssToPhys(cp.x, cp.y);
-      const session = ctx.getSession();
-      const ax = (session?.virtualX ?? 0) + p.x;
-      const ay = (session?.virtualY ?? 0) + p.y;
-      const curMon = ctx.getMonitorForPoint(cp.x, cp.y);
+    const scheduleDeepInspect = (delayMs: number) => {
+      const movedDist = Math.hypot(cssX - lastInspectCursor.x, cssY - lastInspectCursor.y);
+      const now = performance.now();
+      if (inspectDebounceTimer) window.clearTimeout(inspectDebounceTimer);
+      if (movedDist < 3 && now - lastInspectAt < 90) return;
+      inspectDebounceTimer = window.setTimeout(() => {
+        inspectDebounceTimer = null;
+        if (ctx.getPhase() !== "idle") return;
+        const cp = ctx.getCursorPos();
+        lastInspectAt = performance.now();
+        lastInspectCursor = { x: cp.x, y: cp.y };
+        const seq = ++inspectSeq;
+        const loadSeq = ctx.getSessionLoadSeq();
+        const p = ctx.cssToPhys(cp.x, cp.y);
+        const session = ctx.getSession();
+        const ax = (session?.virtualX ?? 0) + p.x;
+        const ay = (session?.virtualY ?? 0) + p.y;
+        const curMon = ctx.getMonitorForPoint(cp.x, cp.y);
 
-      void ctx.lukit.screen
-        .inspectElementAt(ax, ay, {
+        // P0-2：宿主常驻 UIA 工作线程 + latest-wins 单槽队列，实时 ElementFromPoint 直钻最深子项
+        void uiProbeInspectAt(ctx.lukit, ax, ay, {
           includeAncestors: true,
           includeSiblings: true,
           maxAncestors: 24,
           maxSiblings: 64,
           maxDepth: 48,
           timeBudgetMs: 45,
+          latestWins: true,
         })
-        .then((res) => {
-          if (seq !== inspectSeq || ctx.getPhase() !== "idle") return;
-          const elem = res?.element;
-          const b = elem?.bounds;
-          if (!elem || !b || b.width < 8 || b.height < 8) return;
-          const curIdx = ctx.getUiTreeIndex();
-          const curPos = ctx.getCursorPos();
-          if (curIdx?.hasWindows) {
-            const changed = curIdx.ingestInspectElementResult(ax, ay, elem);
-            if (changed > 0) {
+          .then((res) => {
+            if (seq !== inspectSeq || loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") return;
+            const elem = res?.element;
+            const b = elem?.bounds;
+            if (!elem || !b || b.width < 8 || b.height < 8) return;
+            const curIdx = ctx.getUiTreeIndex();
+            const curPos = ctx.getCursorPos();
+            if (curIdx?.hasWindows) {
+              const changed = curIdx.ingestInspectElementResult(ax, ay, elem, true);
+              if (changed > 0) {
+                rebuildRegionStack(curPos.x, curPos.y, false, true);
+              }
+            } else {
+              initialElement = elem;
+              const cssRect = clampRectToBounds(ctx.rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
+              if (!cssRect || !pointInRect(cssRect, curPos.x, curPos.y)) return;
+              if (cssRect.w * cssRect.h >= curMon.w * curMon.h * 0.92) return;
+              uiaCacheRect = cssRect;
               rebuildRegionStack(curPos.x, curPos.y, false, true);
             }
-          } else {
-            const cssRect = clampRectToBounds(ctx.rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
-            if (!cssRect || !pointInRect(cssRect, curPos.x, curPos.y)) return;
-            if (cssRect.w * cssRect.h >= curMon.w * curMon.h * 0.92) return;
-            uiaCacheRect = cssRect;
-            rebuildRegionStack(curPos.x, curPos.y, true);
-          }
-        })
-        .catch(() => {});
+          })
+          .catch(() => {});
+      }, delayMs);
     };
 
-    if (inspectDebounceTimer) window.clearTimeout(inspectDebounceTimer);
-    const delayMs = hasSnapshot ? 55 : 140;
-    if (movedDist >= 6 || now - lastInspectAt >= 200) {
-      inspectDebounceTimer = window.setTimeout(runInspect, delayMs);
+    // P1：只要当前位置不是已 liveVerified 的叶子，移动 >= 3px 立即查询宿主内存 IndexedUiSnapshot（微秒级、零 COM）
+    // 不再被本地缓存中的父容器拦截，避免移入子项时卡死在父级！
+    if (hostSnapActive) {
+      const distHit = Math.hypot(cssX - lastHitTestPos.x, cssY - lastHitTestPos.y);
+      if (distHit >= 3) {
+        const p = ctx.cssToPhys(cssX, cssY);
+        const session = ctx.getSession();
+        const ax = (session?.virtualX ?? 0) + p.x;
+        const ay = (session?.virtualY ?? 0) + p.y;
+        lastHitTestPos = { x: cssX, y: cssY };
+        pendingHitTest = { cssX, cssY, absX: ax, absY: ay };
+
+        if (!hitTestInFlight) {
+          const pumpHitTest = () => {
+            const job = pendingHitTest;
+            if (!job || ctx.getPhase() !== "idle" || !ctx.isHostUiSnapshotActive()) {
+              hitTestInFlight = false;
+              pendingHitTest = null;
+              return;
+            }
+            pendingHitTest = null;
+            hitTestInFlight = true;
+            const seq = ++hitTestSeq;
+            const loadSeq = ctx.getSessionLoadSeq();
+            void uiProbeHitTest(ctx.lukit, job.absX, job.absY, {
+              includeAncestors: true,
+              maxAncestors: 24,
+              fallbackToLive: false,
+            })
+              .then((res) => {
+                if (seq !== hitTestSeq || loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") {
+                  return;
+                }
+                const curPos = ctx.getCursorPos();
+                const curIdx = ctx.getUiTreeIndex();
+                if (res?.hit && res.element) {
+                  if (curIdx?.hasWindows) {
+                    const changed = curIdx.ingestInspectElementResult(job.absX, job.absY, res.element, false);
+                    if (changed > 0) {
+                      rebuildRegionStack(curPos.x, curPos.y, false, true);
+                    }
+                  } else {
+                    initialElement = res.element;
+                    rebuildRegionStack(curPos.x, curPos.y, false, true);
+                  }
+                }
+                // 快照可能因深度/节点预算截断深层子项（如 Electron/Chromium/列表内按钮与图标）：
+                // 停顿 28ms 即走常驻 UIA 线程实时 ElementFromPoint 补齐最深子项并标记 liveVerified！
+                if (!pendingHitTest) {
+                  scheduleDeepInspect(28);
+                }
+              })
+              .catch(() => {})
+              .finally(() => {
+                if (pendingHitTest && loadSeq === ctx.getSessionLoadSeq() && ctx.getPhase() === "idle") {
+                  pumpHitTest();
+                } else {
+                  hitTestInFlight = false;
+                }
+              });
+          };
+          pumpHitTest();
+        }
+      } else {
+        scheduleDeepInspect(28);
+      }
+      return;
     }
+
+    // 兼容模式（旧宿主无 IndexedUiSnapshot）：直接走 P0-2 常驻 UIA 线程（latestWins: true）
+    scheduleDeepInspect(28);
   }
 
   function invalidateAndRefresh(cssX: number, cssY: number): void {
@@ -637,6 +847,13 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
 
   function setInitialUiaRect(rect: Rect | null): void {
     uiaCacheRect = rect;
+  }
+
+  function setInitialElement(elem: ElementRectInfo | null): void {
+    initialElement = elem;
+    if (!elem) {
+      uiaCacheRect = null;
+    }
   }
 
   function isFineCandidate(c: SnapCandidate | null): boolean {
@@ -681,6 +898,7 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     reset,
     invalidateAndRefresh,
     setInitialUiaRect,
+    setInitialElement,
     revealInitialSnap,
     onBackgroundSourceReady,
     clearSnapDeferTimers,
