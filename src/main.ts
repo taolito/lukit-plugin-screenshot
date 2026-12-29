@@ -3,7 +3,6 @@ import {
   syncTheme,
   notifyUser,
   type CaptureSessionPayload,
-  type DisplayBounds,
 } from "./sdk";
 import {
   pinFromClipboard,
@@ -12,14 +11,12 @@ import {
   toggleAllPinsVisibility,
 } from "./pin-actions";
 import { isSettingsRecordingShortcut, mountSettingsView } from "./settings";
-import { captureScreenWithProbe } from "./ui-probe";
+import { createCaptureSession } from "./overlay/session";
 
 const lukit = getLukit({ bindEscapeKey: false });
 
 let isLaunchingCapture = false;
 let overlayPrewarmStarted = false;
-let hostSupportsMemoryParams: boolean | null = null;
-let handledFirstEnter = false;
 
 const OVERLAY_WINDOW_BASE_OPTS = {
   pageId: "overlay",
@@ -43,9 +40,8 @@ async function prewarmOverlay(): Promise<void> {
       ...OVERLAY_WINDOW_BASE_OPTS,
       focus: false,
     });
-    hostSupportsMemoryParams = true;
   } catch {
-    hostSupportsMemoryParams = false;
+    // 预热为性能优化，失败不影响正常打开
   }
 }
 
@@ -60,82 +56,18 @@ async function startCapture(mode: CaptureSessionPayload["mode"] = "capture"): Pr
   isLaunchingCapture = true;
   clearInlineView();
   try {
-    const [displaysRes, capture] = await Promise.all([
-      lukit.screen.listDisplays(),
-      captureScreenWithProbe(lukit, {
-        target: "virtual",
-        format: "raw_rgba",
-        encoding: "frame",
-        hideWindow: true,
-        restoreWindow: false,
-        hideDelayMs: 16,
-        includeInitialElement: true,
-        includeAncestors: true,
-        includeSiblings: true,
-        maxAncestors: 24,
-        maxSiblings: 48,
-        maxDepth: 32,
-        timeBudgetMs: 45,
-        preloadUiSnapshot: true,
-      }),
-    ]);
-
-    if (!capture.frameId || !capture.frameUrl) {
-      throw new Error("宿主未返回零拷贝截屏帧");
-    }
-
-    const vb = displaysRes.virtualBounds;
-    const displays: DisplayBounds[] = (displaysRes.displays ?? []).map((d) => ({
-      id: d.id,
-      x: d.bounds.x,
-      y: d.bounds.y,
-      width: d.bounds.width,
-      height: d.bounds.height,
-      scaleFactor: d.scaleFactor || 1,
-      isPrimary: Boolean(d.isPrimary),
-    }));
-    const primary = displays.find((d) => d.isPrimary) ?? displays[0];
-
-    const session: CaptureSessionPayload = {
-      sessionId: `cap-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-      frameId: capture.frameId,
-      frameUrl: capture.frameUrl,
-      width: capture.width,
-      height: capture.height,
-      virtualX: vb?.x ?? 0,
-      virtualY: vb?.y ?? 0,
-      scaleFactor: primary?.scaleFactor ?? window.devicePixelRatio ?? 1,
-      displays,
-      windows: [],
-      cursor: capture.cursor ?? displaysRes.cursor ?? null,
-      initialElement: capture.initialElement,
-      uiSnapshotPreloading: capture.uiSnapshotPreloading,
+    const session = await createCaptureSession(lukit, {
       mode,
-      createdAt: Date.now(),
-    };
+      prefix: "cap",
+      hideWindow: true,
+      hideDelayMs: 16,
+    });
 
-    if (hostSupportsMemoryParams === false) {
-      await lukit.storage.writeBlob({
-        key: "active-capture-session",
-        text: JSON.stringify(session),
-      });
-    } else if (hostSupportsMemoryParams === null) {
-      void lukit.storage
-        .writeBlob({
-          key: "active-capture-session",
-          text: JSON.stringify(session),
-        })
-        .catch(() => {});
-    }
-
-    const winInfo = await lukit.window.open({
+    await lukit.window.open({
       ...OVERLAY_WINDOW_BASE_OPTS,
       focus: true,
       params: session,
     });
-    if (winInfo?.label) {
-      void lukit.window.postMessage(winInfo.label, { captureSession: session }).catch(() => {});
-    }
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await notifyUser(lukit, "截图启动失败", msg, true);
@@ -196,7 +128,6 @@ function extractInputPayload(input: unknown, params: unknown): string {
 }
 
 function dispatchFeature(code?: string | null, rawPayload = ""): void {
-  handledFirstEnter = true;
   if (code === "settings") {
     void openSettingsInline();
   } else if (code === "pin" || code === "pin-clipboard") {
@@ -232,7 +163,7 @@ function init(): void {
     }
   });
 
-  // 同步优先注册 onEnter / onRouteChange，避免在 async IPC 期间错过宿主首帧事件或触发兜底误截图
+  // 同步注册宿主原子进入、路由与托盘菜单事件，完全事件驱动，不依赖盲等定时器
   lukit.onEnter((event) => {
     const actionCode = resolveActionCode(event.featureCode, event.route, event.params);
     const rawPayload = extractInputPayload(event.input, event.params);
@@ -248,16 +179,17 @@ function init(): void {
     dispatchFeature(actionCode, rawPayload);
   });
 
+  lukit.onTrayMenuClick((event) => {
+    if (event.itemId === "tray-capture") {
+      void startCapture("capture");
+    } else if (event.itemId === "tray-settings") {
+      void openSettingsInline();
+    }
+  });
+
   void syncTheme(lukit).catch(() => {});
   void registerTrayMenu().catch(() => {});
   void prewarmOverlay();
-
-  // 仅兼容极旧宿主未派发 onEnter 的场景；350ms 足够等待正常首帧事件到达
-  window.setTimeout(() => {
-    if (!handledFirstEnter) {
-      dispatchFeature("capture");
-    }
-  }, 350);
 }
 
 init();

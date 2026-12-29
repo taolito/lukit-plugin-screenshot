@@ -199,27 +199,38 @@ impl RegionDetector {
         }
 
         // 4. Merge sub-strokes of the same glyph / multi-part icon (tight intra-glyph proximity)
-        // Two components merge into one atomic glyph/icon if they overlap horizontally with <= 2 ds-px vertical gap
-        // (e.g. 'i' dot, CJK top/bottom) OR overlap vertically with <= 1 ds-px horizontal gap (e.g. CJK radicals, vector icon strokes).
+        // Sort by y0 so we can early-break as soon as o.y0 exceeds cur.y1 + intra_v_gap.
+        comps.sort_by_key(|c| (c.y0, c.x0));
         let mut atomic: Vec<FgComp> = Vec::with_capacity(comps.len());
         let mut used = vec![false; comps.len()];
         let intra_h_gap = if self.scale == 2 { 1usize } else { 2usize };
         let intra_v_gap = if self.scale == 2 { 2usize } else { 3usize };
+        let mut first_unused = 0usize;
 
         for i in 0..comps.len() {
             if used[i] {
                 continue;
             }
             used[i] = true;
+            while first_unused < comps.len() && used[first_unused] {
+                first_unused += 1;
+            }
             let mut cur = comps[i];
             let mut changed = true;
             while changed {
                 changed = false;
-                for j in 0..comps.len() {
+                let max_y0 = cur.y1 + intra_v_gap;
+                for j in first_unused..comps.len() {
                     if used[j] {
                         continue;
                     }
                     let o = &comps[j];
+                    if o.y0 > max_y0 {
+                        break;
+                    }
+                    if o.y1 + intra_v_gap < cur.y0 {
+                        continue;
+                    }
                     let h_overlap = cur.x0 <= o.x1 && o.x0 <= cur.x1;
                     let v_overlap = cur.y0 <= o.y1 && o.y0 <= cur.y1;
                     let h_gap = if cur.x1 < o.x0 {
@@ -258,7 +269,7 @@ impl RegionDetector {
         }
 
         // 5. Group horizontally aligned text glyphs into text lines while keeping icons/avatars cleanly separated!
-        // Sort atomic components left-to-right
+        // Sort atomic components left-to-right so we can early-break once o.x0 > grp.x1 + tight_word_gap + 1.
         atomic.sort_by_key(|c| (c.x0, c.y0));
 
         let min_icon_gap = if self.scale == 2 { 3usize } else { 5usize }; // >= 5-6px physical
@@ -268,21 +279,32 @@ impl RegionDetector {
         let tight_word_gap = if self.scale == 2 { 2usize } else { 4usize };
         let mut clusters: Vec<FgComp> = Vec::with_capacity(atomic.len());
         let mut c_used = vec![false; atomic.len()];
+        let mut c_first_unused = 0usize;
 
         for i in 0..atomic.len() {
             if c_used[i] {
                 continue;
             }
             c_used[i] = true;
+            while c_first_unused < atomic.len() && c_used[c_first_unused] {
+                c_first_unused += 1;
+            }
             let mut grp = atomic[i];
             let mut changed = true;
             while changed {
                 changed = false;
-                for j in 0..atomic.len() {
+                let max_x0 = grp.x1 + tight_word_gap + 1;
+                for j in c_first_unused..atomic.len() {
                     if c_used[j] {
                         continue;
                     }
                     let o = &atomic[j];
+                    if o.x0 > max_x0 {
+                        break;
+                    }
+                    if o.x1 + tight_word_gap + 1 < grp.x0 {
+                        continue;
+                    }
                     let v_ov = grp.y1.min(o.y1).saturating_sub(grp.y0.max(o.y0));
                     let min_h = grp.height().min(o.height()).max(1);
                     let max_h = grp.height().max(o.height());
@@ -317,24 +339,35 @@ impl RegionDetector {
 
         // Second, merge normal text words on the same horizontal baseline into lines,
         // while preserving crisp boundaries around icons/avatars!
-        clusters.sort_by_key(|c| (c.y0 / 4, c.x0));
+        // Sort by y0 so non-overlapping lower rows early-break immediately (v_ov > 0 requires o.y0 <= line.y1).
+        clusters.sort_by_key(|c| (c.y0, c.x0));
         let mut lines: Vec<FgComp> = Vec::with_capacity(clusters.len());
         let mut l_used = vec![false; clusters.len()];
+        let mut l_first_unused = 0usize;
 
         for i in 0..clusters.len() {
             if l_used[i] {
                 continue;
             }
             l_used[i] = true;
+            while l_first_unused < clusters.len() && l_used[l_first_unused] {
+                l_first_unused += 1;
+            }
             let mut line = clusters[i];
             let mut changed = true;
             while changed {
                 changed = false;
-                for j in 0..clusters.len() {
+                for j in l_first_unused..clusters.len() {
                     if l_used[j] {
                         continue;
                     }
                     let o = &clusters[j];
+                    if o.y0 > line.y1 {
+                        break;
+                    }
+                    if o.y1 < line.y0 {
+                        continue;
+                    }
                     let v_ov = line.y1.min(o.y1).saturating_sub(line.y0.max(o.y0));
                     let min_h = line.height().min(o.height()).max(1);
                     let max_h = line.height().max(o.height());

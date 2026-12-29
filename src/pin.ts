@@ -1,23 +1,24 @@
 import {
   getLukit,
+  getSelfLabel as getWindowSelfLabel,
   syncTheme,
   loadSettings,
   buildTimestampName,
-  smartOcrRecognize,
+  canvasToPngDataUrl,
   renderTextToImageDataUrl,
-  openPinWindowFromDataUrl,
+  openPinWindow,
   extractPinInstanceId,
   loadPinRuntimeState,
   savePinRuntimeState,
   setPluginWindowPinned,
 } from "./sdk";
-import { wasmRotate90Cw, wasmFlipHorizontal } from "./wasm-bridge";
+import { smartOcrRecognize } from "./ocr";
 
 const lukit = getLukit({ bindEscapeKey: false });
 const PIN_GLOW_PAD_CSS = 14;
 
 function getSelfLabel(): string | undefined {
-  return lukit.getWindowContext().label || undefined;
+  return getWindowSelfLabel(lukit);
 }
 
 function getGlowPadPhys(): number {
@@ -72,36 +73,24 @@ function extractKeyFromLabel(label?: string | null): string {
   return extractPinInstanceId(label) ?? "";
 }
 
-async function imageToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
+async function loadPinImage(dataUrl: string): Promise<HTMLImageElement> {
   return new Promise((resolve, reject) => {
     const img = new Image();
-    img.onload = () => {
-      const c = document.createElement("canvas");
-      c.width = img.naturalWidth;
-      c.height = img.naturalHeight;
-      const ctx = c.getContext("2d");
-      if (!ctx) return reject(new Error("Canvas context unavailable"));
-      ctx.drawImage(img, 0, 0);
-      resolve(c);
-    };
+    img.onload = () => resolve(img);
     img.onerror = () => reject(new Error("无法加载贴图图片"));
     img.src = dataUrl;
   });
 }
 
-async function imageToImageData(dataUrl: string): Promise<ImageData> {
-  const c = await imageToCanvas(dataUrl);
-  const ctx = c.getContext("2d")!;
-  return ctx.getImageData(0, 0, c.width, c.height);
-}
-
-function imageDataToDataUrl(imgData: ImageData): string {
+async function imageToCanvas(dataUrl: string): Promise<HTMLCanvasElement> {
+  const img = await loadPinImage(dataUrl);
   const c = document.createElement("canvas");
-  c.width = imgData.width;
-  c.height = imgData.height;
-  const ctx = c.getContext("2d")!;
-  ctx.putImageData(imgData, 0, 0);
-  return c.toDataURL("image/png");
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
+  const ctx = c.getContext("2d");
+  if (!ctx) throw new Error("Canvas context unavailable");
+  ctx.drawImage(img, 0, 0);
+  return c;
 }
 
 function updateImageElement(): void {
@@ -140,11 +129,19 @@ async function applyOpacity(nextOpacity: number): Promise<void> {
 }
 
 async function rotate90(): Promise<void> {
-  const src = await imageToImageData(state.dataUrl);
-  const rotated = await wasmRotate90Cw(src);
-  state.naturalWidth = rotated.width;
-  state.naturalHeight = rotated.height;
-  state.dataUrl = imageDataToDataUrl(rotated);
+  if (!state.dataUrl) return;
+  const img = await loadPinImage(state.dataUrl);
+  const c = document.createElement("canvas");
+  c.width = img.naturalHeight;
+  c.height = img.naturalWidth;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  ctx.translate(c.width, 0);
+  ctx.rotate(Math.PI / 2);
+  ctx.drawImage(img, 0, 0);
+  state.naturalWidth = c.width;
+  state.naturalHeight = c.height;
+  state.dataUrl = await canvasToPngDataUrl(c);
   updateImageElement();
   clearOcrLayer();
   await applyZoom(state.zoom);
@@ -152,9 +149,17 @@ async function rotate90(): Promise<void> {
 }
 
 async function flipH(): Promise<void> {
-  const src = await imageToImageData(state.dataUrl);
-  const flipped = await wasmFlipHorizontal(src);
-  state.dataUrl = imageDataToDataUrl(flipped);
+  if (!state.dataUrl) return;
+  const img = await loadPinImage(state.dataUrl);
+  const c = document.createElement("canvas");
+  c.width = img.naturalWidth;
+  c.height = img.naturalHeight;
+  const ctx = c.getContext("2d");
+  if (!ctx) return;
+  ctx.translate(c.width, 0);
+  ctx.scale(-1, 1);
+  ctx.drawImage(img, 0, 0);
+  state.dataUrl = await canvasToPngDataUrl(c);
   updateImageElement();
   clearOcrLayer();
   showHud("水平镜像");
@@ -311,7 +316,12 @@ async function openContextMenu(): Promise<void> {
     const id = res?.selectedId;
     if (id === "pin-selected-text" && selectedText) {
       const rendered = renderTextToImageDataUrl(selectedText);
-      await openPinWindowFromDataUrl(lukit, rendered.dataUrl, rendered.width, rendered.height);
+      await openPinWindow(lukit, {
+        dataUrl: rendered.dataUrl,
+        width: rendered.width,
+        height: rendered.height,
+        unit: "css",
+      });
       showHud("已将选中文字钉到前台");
     } else if (id === "copy") await copyBitmap();
     else if (id === "copy-file") await copyAsFile();

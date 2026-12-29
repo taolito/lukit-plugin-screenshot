@@ -1,4 +1,5 @@
-import { getLukit } from "./sdk";
+import { createLatestRunner } from "./async-queue";
+import { getLukit, getSelfLabel as getWindowSelfLabel } from "./sdk";
 
 const lukit = getLukit({ bindEscapeKey: false });
 const MIN_FRAME_PHYS = 70; // 最小 64px 内容区 + 6px 边框留白
@@ -6,7 +7,7 @@ const MIN_FRAME_PHYS = 70; // 最小 64px 内容区 + 6px 边框留白
 type ResizeDir = "n" | "s" | "e" | "w" | "nw" | "ne" | "sw" | "se";
 
 function getSelfLabel(): string | undefined {
-  return lukit.getWindowContext().label || undefined;
+  return getWindowSelfLabel(lukit);
 }
 
 function parseHashConfig(): { isGif: boolean; isDraggable: boolean; hudLabel: string | null } {
@@ -14,15 +15,9 @@ function parseHashConfig(): { isGif: boolean; isDraggable: boolean; hudLabel: st
     ? window.location.hash.slice(1)
     : window.location.hash;
 
-  if (raw === "gif") {
-    return { isGif: true, isDraggable: false, hudLabel: null };
-  }
-  if (raw === "gif-ready") {
-    return { isGif: true, isDraggable: true, hudLabel: null };
-  }
-  if (raw === "long-ready") {
-    return { isGif: false, isDraggable: true, hudLabel: null };
-  }
+  if (raw === "gif") return { isGif: true, isDraggable: false, hudLabel: null };
+  if (raw === "gif-ready") return { isGif: true, isDraggable: true, hudLabel: null };
+  if (raw === "long-ready") return { isGif: false, isDraggable: true, hudLabel: null };
 
   const sp = new URLSearchParams(raw);
   const mode = sp.get("mode") || "";
@@ -38,12 +33,8 @@ function boot(): void {
   const cfg = parseHashConfig();
   let hudLabel = cfg.hudLabel;
 
-  if (cfg.isGif) {
-    document.body.classList.add("is-gif");
-  }
-  if (cfg.isDraggable) {
-    document.body.classList.add("is-draggable");
-  }
+  if (cfg.isGif) document.body.classList.add("is-gif");
+  if (cfg.isDraggable) document.body.classList.add("is-draggable");
 
   // Esc 取消 / Enter 开始：避免点击选区框获得焦点后 Esc 失效
   window.addEventListener(
@@ -66,7 +57,7 @@ function boot(): void {
     true
   );
 
-  // 实时同步选区窗口位置/尺寸给悬浮工具栏
+  // 实时同步选区窗口位置/尺寸给悬浮工具栏（rAF 合并避免同帧重复 IPC）
   let pendingBounds: {
     physicalX: number;
     physicalY: number;
@@ -101,7 +92,24 @@ function boot(): void {
     }
   };
 
-  // 8 方向缩放状态
+  // 8 方向缩放单槽 latest-wins 执行器
+  const resizeRunner = createLatestRunner<{ x: number; y: number; w: number; h: number }>(
+    async (next) => {
+      const selfLabel = getSelfLabel();
+      if (!selfLabel) return;
+      await lukit.window
+        .setBounds({
+          label: selfLabel,
+          x: next.x,
+          y: next.y,
+          width: next.w,
+          height: next.h,
+          unit: "physical",
+        })
+        .catch(() => {});
+    }
+  );
+
   let activeResize: {
     dir: ResizeDir;
     pointerId: number;
@@ -114,33 +122,6 @@ function boot(): void {
     startH: number;
     sf: number;
   } | null = null;
-  let resizeBusy = false;
-  let pendingResizeRect: { x: number; y: number; w: number; h: number; sf: number } | null = null;
-
-  const flushResize = () => {
-    if (resizeBusy || !pendingResizeRect) return;
-    const next = pendingResizeRect;
-    pendingResizeRect = null;
-    const selfLabel = getSelfLabel();
-    if (!selfLabel) return;
-    resizeBusy = true;
-    void lukit.window
-      .setBounds({
-        label: selfLabel,
-        x: next.x,
-        y: next.y,
-        width: next.w,
-        height: next.h,
-        unit: "physical",
-      })
-      .catch(() => {})
-      .finally(() => {
-        resizeBusy = false;
-        if (pendingResizeRect) {
-          flushResize();
-        }
-      });
-  };
 
   const zones = document.querySelectorAll<HTMLElement>(".resize-zone[data-dir]");
   zones.forEach((zone) => {
@@ -160,9 +141,8 @@ function boot(): void {
         // ignore
       }
 
-      const selfLabel = getSelfLabel();
       void lukit.window
-        .getBounds(selfLabel)
+        .getBounds(getSelfLabel())
         .then((b) => {
           if (!b || !Number.isFinite(b.physicalX) || !Number.isFinite(b.physicalWidth)) return;
           activeResize = {
@@ -193,12 +173,8 @@ function boot(): void {
       let w = startW;
       let h = startH;
 
-      if (dir.includes("e")) {
-        w = Math.max(MIN_FRAME_PHYS, startW + dx);
-      }
-      if (dir.includes("s")) {
-        h = Math.max(MIN_FRAME_PHYS, startH + dy);
-      }
+      if (dir.includes("e")) w = Math.max(MIN_FRAME_PHYS, startW + dx);
+      if (dir.includes("s")) h = Math.max(MIN_FRAME_PHYS, startH + dy);
       if (dir.includes("w")) {
         const nextW = Math.max(MIN_FRAME_PHYS, startW - dx);
         x = startX + (startW - nextW);
@@ -210,8 +186,7 @@ function boot(): void {
         h = nextH;
       }
 
-      pendingResizeRect = { x, y, w, h, sf };
-      flushResize();
+      resizeRunner.enqueue({ x, y, w, h });
       notifyHudBounds({
         physicalX: x,
         physicalY: y,
@@ -234,14 +209,29 @@ function boot(): void {
     zone.addEventListener("pointercancel", endResize);
   });
 
-  // 选区内部按住拖动整体移动位置
+  // 选区内部按住拖动整体移动位置，拖动结束后同步一次最终位置
   document.addEventListener("mousedown", (e) => {
     if (e.button !== 0) return;
     if (!document.body.classList.contains("is-draggable")) return;
     const target = e.target as HTMLElement | null;
     if (target?.closest(".resize-zone")) return;
     e.preventDefault();
-    void lukit.window.startDragging(getSelfLabel()).catch(() => {});
+    const selfLabel = getSelfLabel();
+    void lukit.window
+      .startDragging(selfLabel)
+      .then(() => lukit.window.getBounds(selfLabel))
+      .then((b) => {
+        if (b && Number.isFinite(b.physicalX) && Number.isFinite(b.physicalY)) {
+          notifyHudBounds({
+            physicalX: b.physicalX,
+            physicalY: b.physicalY,
+            physicalWidth: b.physicalWidth,
+            physicalHeight: b.physicalHeight,
+            scaleFactor: b.scaleFactor,
+          });
+        }
+      })
+      .catch(() => {});
   });
 
   lukit.onBoundsChange((ev) => {
@@ -259,13 +249,12 @@ function boot(): void {
   lukit.onWindowMessage((ev) => {
     const payload = ev.payload as { type?: string; hudLabel?: string } | null;
     if (!payload) return;
-    if (payload.hudLabel) {
-      hudLabel = payload.hudLabel;
-    }
+    if (payload.hudLabel) hudLabel = payload.hudLabel;
     if (payload.type === "gif-recording" || payload.type === "long-capturing") {
       document.body.classList.remove("is-draggable");
       activeResize = null;
       pendingBounds = null;
+      resizeRunner.cancel();
     } else if (payload.type === "gif-ready") {
       document.body.classList.add("is-gif", "is-draggable");
     } else if (payload.type === "long-ready") {

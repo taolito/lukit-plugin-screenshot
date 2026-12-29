@@ -115,15 +115,14 @@ function stopActiveRecorder(): void {
   }
 }
 
-async function bindShortcut(code: string, label: string, shortcut: string): Promise<void> {
+async function bindShortcut(code: string, shortcut: string): Promise<void> {
   try {
     const itemMeta = SHORTCUT_ITEMS.find((it) => it.code === code);
     await lukit.shortcuts.bind({
       shortcut,
-      hotkey: shortcut,
       featureCode: code,
       openMode: itemMeta?.openMode ?? "window",
-    } as Parameters<typeof lukit.shortcuts.bind>[0]);
+    });
   } catch (err) {
     await notifyUser(
       lukit,
@@ -181,7 +180,6 @@ async function render(): Promise<void> {
                 type="button"
                 class="shortcut-suggest-btn ${isSuggestedApplied ? "is-applied" : ""}"
                 data-sc-apply="${s.code}"
-                data-sc-label="${s.label}"
                 data-sc-shortcut="${s.placeholder}"
                 title="${isSuggestedApplied ? "当前已使用推荐快捷键" : `点击直接设为 ${s.placeholder}`}"
                 ${isSuggestedApplied ? "disabled" : ""}
@@ -192,7 +190,6 @@ async function render(): Promise<void> {
                 type="button"
                 class="shortcut-recorder ${bound ? "is-bound" : ""}"
                 data-sc-recorder="${s.code}"
-                data-sc-label="${s.label}"
                 data-sc-placeholder="${s.placeholder}"
                 data-sc-bound="${bound}"
                 title="点击后按下对应组合键绑定，Esc 取消，Backspace 解绑"
@@ -322,11 +319,10 @@ async function render(): Promise<void> {
     btn.addEventListener("click", () => {
       const code = btn.dataset.scApply;
       const shortcut = btn.dataset.scShortcut;
-      const label = btn.dataset.scLabel || code || "";
       if (!code || !shortcut) return;
       stopActiveRecorder();
       btn.disabled = true;
-      void bindShortcut(code, label, shortcut);
+      void bindShortcut(code, shortcut);
     });
   });
 
@@ -338,7 +334,6 @@ async function render(): Promise<void> {
       if (wasRecording) return;
 
       const code = btn.dataset.scRecorder!;
-      const label = btn.dataset.scLabel || code;
       const prevBound = btn.dataset.scBound || "";
       let saving = false;
 
@@ -410,7 +405,7 @@ async function render(): Promise<void> {
         window.removeEventListener("mousedown", onOutsideClick, true);
         activeRecorderCleanup = null;
 
-        void bindShortcut(code, label, shortcut);
+        void bindShortcut(code, shortcut);
       };
 
       const onKeyUp = (e: KeyboardEvent) => {
@@ -465,8 +460,7 @@ async function render(): Promise<void> {
   root.querySelectorAll<HTMLButtonElement>("[data-switch]").forEach((sw) => {
     const key = sw.dataset.switch as keyof PluginSettings;
     sw.addEventListener("click", async () => {
-      const curr = await loadSettings(lukit);
-      await saveSettings(lukit, { [key]: !curr[key] } as Partial<PluginSettings>);
+      await saveSettings(lukit, { [key]: !settings[key] } as Partial<PluginSettings>);
       await render();
     });
   });

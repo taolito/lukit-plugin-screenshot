@@ -375,17 +375,17 @@ pub extern "C" fn gif_add_frame(rgba_ptr: *const u8, byte_len: usize, delay_cs: 
     0
 }
 
-/// 结束 GIF89a 编码并返回总字节数
+/// 结束 GIF89a 编码并返回总字节数（零拷贝移出编码缓冲）
 #[no_mangle]
 pub extern "C" fn gif_finish() -> usize {
     let bytes = {
         let Ok(mut guard) = GIF_STATE.lock() else {
             return 0;
         };
-        let Some(mut enc) = guard.take() else {
+        let Some(enc) = guard.take() else {
             return 0;
         };
-        enc.finish().to_vec()
+        enc.into_bytes()
     };
     let len = bytes.len();
     if let Ok(mut out) = GIF_OUTPUT.lock() {
@@ -401,6 +401,15 @@ pub extern "C" fn gif_output_ptr() -> *const u8 {
         out.as_ptr()
     } else {
         std::ptr::null()
+    }
+}
+
+/// 拷贝完 GIF89a 输出后主动释放 WASM 侧结果缓冲，避免数 MB 数据长期滞留
+#[no_mangle]
+pub extern "C" fn gif_clear_output() {
+    if let Ok(mut out) = GIF_OUTPUT.lock() {
+        out.clear();
+        out.shrink_to_fit();
     }
 }
 

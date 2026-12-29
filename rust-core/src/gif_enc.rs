@@ -1,10 +1,17 @@
 /// 零依赖纯 Rust GIF89a 动画编码器（供区域录屏导出 GIF，支持 256 色 6x6x6 + 灰度调色板与标准可变宽 LZW 压缩）
 
+const LZW_HASH_SIZE: usize = 8192;
+
 pub struct GifEncoder {
     width: u16,
     height: u16,
     out: Vec<u8>,
     finished: bool,
+    // 复用逐帧量化与 LZW 哈希表缓冲，避免 360 帧录屏产生数百 MB 瞬时堆分配
+    indices_buf: Vec<u8>,
+    lzw_keys: Vec<u32>,
+    lzw_vals: Vec<u16>,
+    sub_block: Vec<u8>,
 }
 
 impl GifEncoder {
@@ -44,11 +51,16 @@ impl GifEncoder {
             0x03, 0x01, 0x00, 0x00, 0x00,
         ]);
 
+        let pixel_count = (width as usize).saturating_mul(height as usize);
         Self {
             width,
             height,
             out,
             finished: false,
+            indices_buf: Vec::with_capacity(pixel_count),
+            lzw_keys: vec![u32::MAX; LZW_HASH_SIZE],
+            lzw_vals: vec![0u16; LZW_HASH_SIZE],
+            sub_block: Vec::with_capacity(255),
         }
     }
 
@@ -90,15 +102,21 @@ impl GifEncoder {
         self.out.extend_from_slice(&self.height.to_le_bytes());
         self.out.push(0x00); // no local color table
 
-        // Quantize RGBA -> indexed pixels
-        let mut indices = Vec::with_capacity(pixel_count);
+        // Quantize RGBA -> indexed pixels into reusable buffer
+        self.indices_buf.clear();
         for px in rgba[..pixel_count * 4].chunks_exact(4) {
-            indices.push(Self::rgb_to_index(px[0], px[1], px[2]));
+            self.indices_buf.push(Self::rgb_to_index(px[0], px[1], px[2]));
         }
 
         // LZW Minimum Code Size = 8
         self.out.push(8);
-        lzw_encode_gif(&indices, &mut self.out);
+        lzw_encode_gif(
+            &self.indices_buf,
+            &mut self.lzw_keys,
+            &mut self.lzw_vals,
+            &mut self.sub_block,
+            &mut self.out,
+        );
         self.out.push(0x00); // sub-block terminator
         true
     }
@@ -110,21 +128,33 @@ impl GifEncoder {
         }
         &self.out
     }
+
+    /// 零拷贝移出已编码 GIF 字节，避免 finish 阶段复制整份数 MB 动画缓冲
+    pub fn into_bytes(mut self) -> Vec<u8> {
+        if !self.finished {
+            self.out.push(0x3B);
+            self.finished = true;
+        }
+        self.out
+    }
 }
 
 /// 标准 GIF LZW 编码器（最小码宽 8，最大码宽 12，支持满表自动 CLEAR）
-fn lzw_encode_gif(indices: &[u8], out: &mut Vec<u8>) {
+fn lzw_encode_gif(
+    indices: &[u8],
+    keys: &mut [u32],
+    vals: &mut [u16],
+    sub_block: &mut Vec<u8>,
+    out: &mut Vec<u8>,
+) {
     const MIN_CODE_SIZE: u8 = 8;
     const CLEAR_CODE: u16 = 256;
     const EOI_CODE: u16 = 257;
     const MAX_TABLE: usize = 4096;
 
-    // 开放寻址哈希表：(prefix << 8 | suffix) -> code
-    const HASH_SIZE: usize = 8192;
-    let mut keys = vec![u32::MAX; HASH_SIZE];
-    let mut vals = vec![0u16; HASH_SIZE];
+    keys.fill(u32::MAX);
+    sub_block.clear();
 
-    let mut sub_block = Vec::with_capacity(255);
     let mut bit_buf: u32 = 0;
     let mut bit_count: u8 = 0;
 
@@ -145,15 +175,15 @@ fn lzw_encode_gif(indices: &[u8], out: &mut Vec<u8>) {
 
     let mut next_code: u16 = 258;
     let mut code_size: u8 = MIN_CODE_SIZE + 1;
-    flush_bits(CLEAR_CODE, code_size, &mut sub_block, out);
+    flush_bits(CLEAR_CODE, code_size, sub_block, out);
 
     if indices.is_empty() {
-        flush_bits(EOI_CODE, code_size, &mut sub_block, out);
+        flush_bits(EOI_CODE, code_size, sub_block, out);
     } else {
         let mut prefix: u16 = indices[0] as u16;
         for &k in &indices[1..] {
             let key = ((prefix as u32) << 8) | (k as u32);
-            let mut slot = ((key.wrapping_mul(2654435761)) >> 19) as usize & (HASH_SIZE - 1);
+            let mut slot = ((key.wrapping_mul(2654435761)) >> 19) as usize & (LZW_HASH_SIZE - 1);
             let mut found = None;
             loop {
                 let cur = keys[slot];
@@ -164,13 +194,13 @@ fn lzw_encode_gif(indices: &[u8], out: &mut Vec<u8>) {
                     found = Some(vals[slot]);
                     break;
                 }
-                slot = (slot + 1) & (HASH_SIZE - 1);
+                slot = (slot + 1) & (LZW_HASH_SIZE - 1);
             }
 
             if let Some(code) = found {
                 prefix = code;
             } else {
-                flush_bits(prefix, code_size, &mut sub_block, out);
+                flush_bits(prefix, code_size, sub_block, out);
                 if (next_code as usize) < MAX_TABLE {
                     keys[slot] = key;
                     vals[slot] = next_code;
@@ -179,7 +209,7 @@ fn lzw_encode_gif(indices: &[u8], out: &mut Vec<u8>) {
                     }
                     next_code += 1;
                 } else {
-                    flush_bits(CLEAR_CODE, code_size, &mut sub_block, out);
+                    flush_bits(CLEAR_CODE, code_size, sub_block, out);
                     keys.fill(u32::MAX);
                     next_code = 258;
                     code_size = MIN_CODE_SIZE + 1;
@@ -187,8 +217,8 @@ fn lzw_encode_gif(indices: &[u8], out: &mut Vec<u8>) {
                 prefix = k as u16;
             }
         }
-        flush_bits(prefix, code_size, &mut sub_block, out);
-        flush_bits(EOI_CODE, code_size, &mut sub_block, out);
+        flush_bits(prefix, code_size, sub_block, out);
+        flush_bits(EOI_CODE, code_size, sub_block, out);
     }
 
     if bit_count > 0 {
@@ -196,6 +226,6 @@ fn lzw_encode_gif(indices: &[u8], out: &mut Vec<u8>) {
     }
     if !sub_block.is_empty() {
         out.push(sub_block.len() as u8);
-        out.extend_from_slice(&sub_block);
+        out.extend_from_slice(sub_block);
     }
 }

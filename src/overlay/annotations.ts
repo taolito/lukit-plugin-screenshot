@@ -1,4 +1,4 @@
-import { wasmApplyBlur, wasmApplyMosaic } from "../wasm-bridge";
+import { wasmApplyFilterInPlace } from "../wasm-bridge";
 import { normalizeRect, pointToSegDist } from "./geometry";
 import type { Annotation, Rect, ToolKind } from "./types";
 
@@ -7,11 +7,15 @@ export function nextAnnoId(): string {
   return `a-${annoIdSeq++}`;
 }
 
-export function cloneAnnotations(list: Annotation[]): Annotation[] {
-  return list.map((a) => ({
+export function cloneAnnotation(a: Annotation): Annotation {
+  return {
     ...a,
     points: a.points ? a.points.map((pt) => ({ ...pt })) : undefined,
-  }));
+  };
+}
+
+export function cloneAnnotations(list: Annotation[]): Annotation[] {
+  return list.map(cloneAnnotation);
 }
 
 export function hasFilteredAnnotations(list: Annotation[]): boolean {
@@ -23,30 +27,83 @@ export function isAnnotationInteractive(a: Annotation, activeTool: ToolKind): bo
   return activeTool === a.kind;
 }
 
-/** Localized ROI mosaic/blur rebuild — only copies the affected rectangle into Rust WASM! */
+function unionRects(a: Rect | null, b: Rect | null): Rect | null {
+  if (!a) return b;
+  if (!b) return a;
+  const x1 = Math.min(a.x, b.x);
+  const y1 = Math.min(a.y, b.y);
+  const x2 = Math.max(a.x + a.w, b.x + b.w);
+  const y2 = Math.max(a.y + a.h, b.y + b.h);
+  return { x: x1, y: y1, w: Math.max(1, x2 - x1), h: Math.max(1, y2 - y1) };
+}
+
+/**
+ * 局部脏矩形 CPU-RAM 马赛克/模糊重建：
+ * - 仅从内存 origImageData 拷贝「上次脏区 ∪ 本次滤镜区」的最小包围盒，0 次 GPU getImageData 回读；
+ * - 仅上传脏矩形到 bgCtx，彻底避免双屏 4K 每次重绘上传 30-66MB 全屏纹理！
+ */
 export async function rebuildFilteredLayer(
   origImageData: ImageData | null,
   bgCtx: CanvasRenderingContext2D,
   annotations: Annotation[],
-  rectCssToPhys: (r: Rect) => Rect
-): Promise<void> {
-  if (!origImageData) return;
-  bgCtx.putImageData(origImageData, 0, 0);
+  rectCssToPhys: (r: Rect) => Rect,
+  prevDirtyRect: Rect | null
+): Promise<Rect | null> {
+  if (!origImageData) return null;
 
-  const pixelEffects = annotations.filter((a) => a.kind === "mosaic" || a.kind === "blur");
-  if (pixelEffects.length === 0) return;
+  const pixelEffects: Array<{ kind: "mosaic" | "blur"; rect: Rect; strength: number }> = [];
+  let curBounds: Rect | null = null;
 
-  for (const a of pixelEffects) {
+  for (const a of annotations) {
+    if (a.kind !== "mosaic" && a.kind !== "blur") continue;
     const r = rectCssToPhys(normalizeRect(a.x1, a.y1, a.x2, a.y2));
     if (r.w < 2 || r.h < 2) continue;
-    const subData = bgCtx.getImageData(r.x, r.y, r.w, r.h);
-    const localRect = { x: 0, y: 0, w: r.w, h: r.h };
-    const processed =
-      a.kind === "mosaic"
-        ? await wasmApplyMosaic(subData, localRect, Math.max(4, Math.round(a.strokeWidth)))
-        : await wasmApplyBlur(subData, localRect, Math.max(3, Math.round(a.strokeWidth * 0.7)));
-    bgCtx.putImageData(processed, r.x, r.y);
+    pixelEffects.push({
+      kind: a.kind,
+      rect: r,
+      strength: a.kind === "mosaic" ? Math.max(4, Math.round(a.strokeWidth)) : Math.max(3, Math.round(a.strokeWidth * 0.7)),
+    });
+    curBounds = unionRects(curBounds, r);
   }
+
+  const dirty = unionRects(prevDirtyRect, curBounds);
+  if (!dirty) return null;
+
+  // 无任何马赛克/模糊时，仅用 7 参数 putImageData 局部恢复旧脏区即可，零全屏纹理上传
+  if (pixelEffects.length === 0) {
+    bgCtx.putImageData(origImageData, 0, 0, dirty.x, dirty.y, dirty.w, dirty.h);
+    return null;
+  }
+
+  const srcW = origImageData.width;
+  const srcH = origImageData.height;
+  const ux = Math.max(0, Math.min(srcW - 1, dirty.x));
+  const uy = Math.max(0, Math.min(srcH - 1, dirty.y));
+  const uw = Math.max(1, Math.min(srcW - ux, dirty.w));
+  const uh = Math.max(1, Math.min(srcH - uy, dirty.h));
+
+  // 直接从 CPU 侧 origImageData 拷贝局部脏矩形，彻底免除 GPU -> CPU readback 停顿
+  const roiBuf = new Uint8ClampedArray(uw * uh * 4);
+  const srcData = origImageData.data;
+  const srcStride = srcW * 4;
+  const dstStride = uw * 4;
+  for (let row = 0; row < uh; row++) {
+    const srcOff = (uy + row) * srcStride + ux * 4;
+    roiBuf.set(srcData.subarray(srcOff, srcOff + dstStride), row * dstStride);
+  }
+
+  for (const fx of pixelEffects) {
+    const localRect = {
+      x: fx.rect.x - ux,
+      y: fx.rect.y - uy,
+      w: fx.rect.w,
+      h: fx.rect.h,
+    };
+    await wasmApplyFilterInPlace(fx.kind, roiBuf, uw, uh, localRect, fx.strength);
+  }
+
+  bgCtx.putImageData(new ImageData(roiBuf, uw, uh), ux, uy);
+  return curBounds;
 }
 
 let measureCtx: CanvasRenderingContext2D | null = null;
@@ -117,17 +174,6 @@ export function worldToLocal(a: Annotation, wx: number, wy: number): { x: number
   const dy = wy - b.cy;
   const c = Math.cos(-rot);
   const s = Math.sin(-rot);
-  return { x: b.cx + dx * c - dy * s, y: b.cy + dx * s + dy * c };
-}
-
-export function localToWorld(a: Annotation, lx: number, ly: number): { x: number; y: number } {
-  const b = getAnnotationBounds(a);
-  const rot = a.rotation || 0;
-  if (Math.abs(rot) < 1e-4) return { x: lx, y: ly };
-  const dx = lx - b.cx;
-  const dy = ly - b.cy;
-  const c = Math.cos(rot);
-  const s = Math.sin(rot);
   return { x: b.cx + dx * c - dy * s, y: b.cy + dx * s + dy * c };
 }
 

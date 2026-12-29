@@ -4,7 +4,7 @@ import {
   loadSettings,
   notifyUser,
   renderTextToImageDataUrl,
-  openPinWindowFromDataUrl,
+  openPinWindow,
   extractPinInstanceId,
   loadPinRuntimeState,
   savePinRuntimeState,
@@ -18,49 +18,25 @@ export async function pinFromClipboard(lukit: LukitClient, initialText?: string)
     const directText = (initialText || "").trim();
     if (directText) {
       const rendered = renderTextToImageDataUrl(directText);
-      await openPinWindowFromDataUrl(lukit, rendered.dataUrl, rendered.width, rendered.height);
+      await openPinWindow(lukit, {
+        dataUrl: rendered.dataUrl,
+        width: rendered.width,
+        height: rendered.height,
+        unit: "css",
+      });
       return;
     }
 
     const img = await lukit.clipboard.readImage({ encoding: "dataUrl" }).catch(() => null);
     if (img && img.dataUrl) {
-      const blobKey = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      await lukit.storage.writeBlob({ key: blobKey, dataUrl: img.dataUrl });
-
-      const cursorInfo = await lukit.screen.getCursor().catch(() => ({ cursor: null }));
-      const rawW = Math.max(120, img.width || 480);
-      const rawH = Math.max(90, img.height || 360);
-      const fitScale = Math.min(1, 1200 / rawW, 820 / rawH);
-      const w = Math.max(60, Math.round(rawW * fitScale));
-      const h = Math.max(40, Math.round(rawH * fitScale));
-      const cx = cursorInfo.cursor ? Math.round(cursorInfo.cursor.x - w / 2) : undefined;
-      const cy = cursorInfo.cursor ? Math.round(cursorInfo.cursor.y - h / 2) : undefined;
-      const hashParams = new URLSearchParams({
-        key: blobKey,
-        w: String(w),
-        h: String(h),
-        ...(cx !== undefined && cy !== undefined ? { x: String(cx), y: String(cy) } : {}),
+      await openPinWindow(lukit, {
+        dataUrl: img.dataUrl,
+        width: Math.max(120, img.width || 480),
+        height: Math.max(90, img.height || 360),
+        unit: "physical",
+        maxPhysW: 1200,
+        maxPhysH: 820,
       });
-
-      const opened = await lukit.window.open({
-        pageId: "pin",
-        instanceId: blobKey,
-        entry: `pin.html#${hashParams.toString()}`,
-        mode: "custom",
-        transparent: true,
-        decorations: false,
-        alwaysOnTop: true,
-        resizable: true,
-        excludeFromCapture: true,
-        hideOnBlur: false,
-        focus: true,
-        hideMainWindow: false,
-        reusable: false,
-        performanceProfile: "balanced",
-      });
-      if (opened?.label) {
-        await setPluginWindowPinned(lukit, opened.label, true);
-      }
       return;
     }
 
@@ -68,7 +44,12 @@ export async function pinFromClipboard(lukit: LukitClient, initialText?: string)
     const clipText = (clipTextRes?.text || "").trim();
     if (clipText) {
       const rendered = renderTextToImageDataUrl(clipText);
-      await openPinWindowFromDataUrl(lukit, rendered.dataUrl, rendered.width, rendered.height);
+      await openPinWindow(lukit, {
+        dataUrl: rendered.dataUrl,
+        width: rendered.width,
+        height: rendered.height,
+        unit: "css",
+      });
       return;
     }
 
@@ -234,7 +215,12 @@ export async function pinSelectedText(lukit: LukitClient): Promise<void> {
     }
 
     const rendered = renderTextToImageDataUrl(selectedText);
-    await openPinWindowFromDataUrl(lukit, rendered.dataUrl, rendered.width, rendered.height);
+    await openPinWindow(lukit, {
+      dataUrl: rendered.dataUrl,
+      width: rendered.width,
+      height: rendered.height,
+      unit: "css",
+    });
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await notifyUser(lukit, "选中文字贴图失败", msg, true);

@@ -97,26 +97,71 @@ export async function encodeFramesToMp4(
   });
 
   let encodeError: Error | null = null;
+  let notifyQueueWaiter: (() => void) | null = null;
+  const wakeQueueWaiter = () => {
+    const fn = notifyQueueWaiter;
+    if (fn) {
+      notifyQueueWaiter = null;
+      fn();
+    }
+  };
+
   const encoder = new VideoEncoder({
     output: (chunk, meta) => {
       muxer.addVideoChunk(chunk, meta);
     },
     error: (err) => {
       encodeError = err instanceof Error ? err : new Error(String(err));
+      wakeQueueWaiter();
     },
   });
+  encoder.addEventListener("dequeue", wakeQueueWaiter);
+
+  const waitForQueueCapacity = async (maxQueueSize: number): Promise<void> => {
+    while (encoder.encodeQueueSize > maxQueueSize) {
+      if (encodeError) throw encodeError;
+      if (encoder.state === "closed") return;
+      await new Promise<void>((resolve) => {
+        notifyQueueWaiter = resolve;
+      });
+    }
+  };
 
   encoder.configure(encoderConfig);
 
-  // 离屏画布用于承载每帧 RGBA，并在需要补齐偶数边时复用边缘像素，避免出现黑边
-  const canvas = document.createElement("canvas");
-  canvas.width = encW;
-  canvas.height = encH;
-  const ctx = canvas.getContext("2d", { alpha: false });
-  if (!ctx) {
-    encoder.close();
-    throw new Error("无法创建 MP4 编码画布上下文");
-  }
+  // 偶数尺寸直接用 RGBA 原始缓冲构建 VideoFrame，零 Canvas/putImageData 拷贝；奇数尺寸或不支持时按需懒建补边画布
+  let padCanvas: HTMLCanvasElement | null = null;
+  let padCtx: CanvasRenderingContext2D | null = null;
+  let canUseDirectRgbaFrame = encW === width && encH === height;
+
+  const createFrameViaPadCanvas = (
+    f: RecordedRawFrame,
+    timestampUs: number,
+    durationUs: number
+  ): VideoFrame => {
+    if (!padCanvas || !padCtx) {
+      padCanvas = document.createElement("canvas");
+      padCanvas.width = encW;
+      padCanvas.height = encH;
+      padCtx = padCanvas.getContext("2d", { alpha: false });
+      if (!padCtx) {
+        throw new Error("无法创建 MP4 编码画布上下文");
+      }
+    }
+    const imgData = new ImageData(
+      new Uint8ClampedArray(f.rgba.buffer as ArrayBuffer, f.rgba.byteOffset, f.rgba.byteLength),
+      width,
+      height
+    );
+    padCtx.putImageData(imgData, 0, 0);
+    if (encW > width) {
+      padCtx.drawImage(padCanvas, width - 1, 0, 1, height, width, 0, encW - width, height);
+    }
+    if (encH > height) {
+      padCtx.drawImage(padCanvas, 0, height - 1, encW, 1, 0, height, encW, encH - height);
+    }
+    return new VideoFrame(padCanvas, { timestamp: timestampUs, duration: durationUs });
+  };
 
   const nominalDurationUs = Math.round(1_000_000 / safeFps);
   const keyFrameInterval = Math.max(10, safeFps * 2);
@@ -127,20 +172,6 @@ export async function encodeFramesToMp4(
       if (encodeError) throw encodeError;
 
       const f = frames[i];
-      const imgData = new ImageData(
-        new Uint8ClampedArray(f.rgba.buffer as ArrayBuffer, f.rgba.byteOffset, f.rgba.byteLength),
-        width,
-        height
-      );
-      ctx.putImageData(imgData, 0, 0);
-
-      // 若宽高补齐了偶数像素，复制右侧/底侧 1px 边缘像素消除黑边
-      if (encW > width) {
-        ctx.drawImage(canvas, width - 1, 0, 1, height, width, 0, encW - width, height);
-      }
-      if (encH > height) {
-        ctx.drawImage(canvas, 0, height - 1, encW, 1, 0, height, encW, encH - height);
-      }
 
       // 真实采集时间戳（单调递增，避免录制耗时抖动导致音画/倍速异常）
       let timestampUs = Math.max(0, Math.round(f.timestampMs * 1000));
@@ -157,17 +188,28 @@ export async function encodeFramesToMp4(
         }
       }
 
-      const videoFrame = new VideoFrame(canvas, {
-        timestamp: timestampUs,
-        duration: durationUs,
-      });
+      let videoFrame: VideoFrame;
+      if (canUseDirectRgbaFrame) {
+        try {
+          videoFrame = new VideoFrame(f.rgba, {
+            format: "RGBA",
+            codedWidth: width,
+            codedHeight: height,
+            timestamp: timestampUs,
+            duration: durationUs,
+          });
+        } catch {
+          canUseDirectRgbaFrame = false;
+          videoFrame = createFrameViaPadCanvas(f, timestampUs, durationUs);
+        }
+      } else {
+        videoFrame = createFrameViaPadCanvas(f, timestampUs, durationUs);
+      }
 
       try {
-        // 简单背压控制，防止 WebView2 GPU 编码队列积压
-        while (encoder.encodeQueueSize > 8) {
-          if (encodeError) throw encodeError;
-          await new Promise((r) => window.setTimeout(r, 4));
-        }
+        // 事件驱动背压控制（基于 WebCodecs dequeue 事件），防止 GPU 编码队列积压
+        await waitForQueueCapacity(8);
+        if (encodeError) throw encodeError;
         encoder.encode(videoFrame, { keyFrame: i === 0 || i % keyFrameInterval === 0 });
       } finally {
         videoFrame.close();
@@ -181,6 +223,7 @@ export async function encodeFramesToMp4(
     await encoder.flush();
     if (encodeError) throw encodeError;
   } finally {
+    encoder.removeEventListener("dequeue", wakeQueueWaiter);
     if (encoder.state !== "closed") {
       try {
         encoder.close();

@@ -1,11 +1,13 @@
 import type { LukitClient, OcrLine } from "@taolito/lukit-plugin-sdk";
+import { computeHudBoundsForRect, getHudCssWidth, HUD_CSS_HEIGHT } from "../live-hud/geometry";
+import { smartOcrRecognize } from "../ocr";
 import {
   buildTimestampName,
   canvasToPngBase64,
   canvasToPngDataUrl,
   notifyUser,
+  openPinWindow,
   saveSettings,
-  smartOcrRecognize,
   type CaptureSessionPayload,
   type PluginSettings,
 } from "../sdk";
@@ -79,7 +81,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
 
   async function copySelectionBitmap(): Promise<void> {
     if (!ctx.getSelection() || exportInFlight) return;
-    const showNotif = ctx.getSettings().showNotification;
     const zeroCopy = canUseZeroCopyFrame();
     exportInFlight = true;
     try {
@@ -99,8 +100,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
 
       const c = compositeSelectionCanvas();
       if (!c) return;
-      const w = c.width;
-      const h = c.height;
       const b64Promise = canvasToPngBase64(c);
       await ctx.closeOverlay();
       try {
@@ -117,7 +116,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
   async function copySelectionAsFile(): Promise<void> {
     if (!ctx.getSelection() || exportInFlight) return;
     const settings = ctx.getSettings();
-    const showNotif = settings.showNotification;
     const fileName = buildTimestampName(settings.filePrefix, "png");
     const zeroCopy = canUseZeroCopyFrame();
     exportInFlight = true;
@@ -169,15 +167,24 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         typeof ctx.lukit.dialog.pickSavePath === "function" &&
         typeof ctx.lukit.dialog.writeSaveTarget === "function";
 
-      if (zeroCopy) {
-        const { frameId, region } = zeroCopy;
-        if (hasTwoStageSave) {
-          const picked = await ctx.lukit.dialog.pickSavePath({
-            title: "保存截图",
-            defaultName,
-            filters,
-          });
-          if (picked.canceled || !picked.saveToken) return;
+      if (hasTwoStageSave) {
+        const b64Promise = zeroCopy
+          ? null
+          : (() => {
+              const c = compositeSelectionCanvas();
+              return c ? canvasToPngBase64(c) : null;
+            })();
+        if (!zeroCopy && !b64Promise) return;
+
+        const picked = await ctx.lukit.dialog.pickSavePath({
+          title: "保存截图",
+          defaultName,
+          filters,
+        });
+        if (picked.canceled || !picked.saveToken) return;
+
+        if (zeroCopy) {
+          const { frameId, region } = zeroCopy;
           const writePromise = ctx.lukit.dialog.writeSaveTarget({
             saveToken: picked.saveToken,
             frameId,
@@ -196,34 +203,9 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
           return;
         }
 
-        const res = await ctx.lukit.dialog.saveFile({
-          title: "保存截图",
-          defaultName,
-          filters,
-          frameId,
-          region,
-          compression: "balanced",
-        });
-        if (!res.canceled && res.path) {
-          await ctx.closeOverlay();
-          await notifyUser(ctx.lukit, "截图已保存", res.path, showNotif);
-        }
-        return;
-      }
-
-      const c = compositeSelectionCanvas();
-      if (!c) return;
-      if (hasTwoStageSave) {
-        const b64Promise = canvasToPngBase64(c);
-        const picked = await ctx.lukit.dialog.pickSavePath({
-          title: "保存截图",
-          defaultName,
-          filters,
-        });
-        if (picked.canceled || !picked.saveToken) return;
         await ctx.closeOverlay();
         try {
-          const base64 = await b64Promise;
+          const base64 = await b64Promise!;
           const written = await ctx.lukit.dialog.writeSaveTarget({
             saveToken: picked.saveToken,
             base64,
@@ -235,13 +217,28 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         return;
       }
 
-      const base64 = await canvasToPngBase64(c);
-      const res = await ctx.lukit.dialog.saveFile({
-        title: "保存截图",
-        defaultName,
-        filters,
-        base64,
-      });
+      const payload = zeroCopy
+        ? { frameId: zeroCopy.frameId, region: zeroCopy.region, compression: "balanced" as const }
+        : (() => {
+            const c = compositeSelectionCanvas();
+            return c ? { canvas: c } : null;
+          })();
+      if (!payload) return;
+
+      const res =
+        "canvas" in payload
+          ? await ctx.lukit.dialog.saveFile({
+              title: "保存截图",
+              defaultName,
+              filters,
+              base64: await canvasToPngBase64(payload.canvas),
+            })
+          : await ctx.lukit.dialog.saveFile({
+              title: "保存截图",
+              defaultName,
+              filters,
+              ...payload,
+            });
       if (!res.canceled && res.path) {
         await ctx.closeOverlay();
         await notifyUser(ctx.lukit, "截图已保存", res.path, showNotif);
@@ -319,44 +316,17 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
     if (!c) return;
     try {
       const dataUrl = await canvasToPngDataUrl(c);
-      const blobKey = `pin-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
-      await ctx.lukit.storage.writeBlob({ key: blobKey, dataUrl });
-
       const session = ctx.getSession();
       const pr = ctx.rectCssToPhys(selection);
-      const absX = (session?.virtualX ?? 0) + pr.x;
-      const absY = (session?.virtualY ?? 0) + pr.y;
-      const sf = session?.scaleFactor || window.devicePixelRatio || 1;
-      const hashParams = new URLSearchParams({
-        key: blobKey,
-        x: String(absX),
-        y: String(absY),
-        w: String(pr.w),
-        h: String(pr.h),
+      await openPinWindow(ctx.lukit, {
+        dataUrl,
+        width: pr.w,
+        height: pr.h,
+        unit: "physical",
+        x: (session?.virtualX ?? 0) + pr.x,
+        y: (session?.virtualY ?? 0) + pr.y,
+        scaleFactor: session?.scaleFactor,
       });
-
-      const pinWin = await ctx.lukit.window.open({
-        pageId: "pin",
-        instanceId: blobKey,
-        entry: `pin.html#${hashParams.toString()}`,
-        mode: "custom",
-        width: Math.max(24, Math.round(pr.w / sf)) + 28,
-        height: Math.max(24, Math.round(pr.h / sf)) + 28,
-        transparent: true,
-        decorations: false,
-        alwaysOnTop: true,
-        resizable: true,
-        excludeFromCapture: true,
-        hideOnBlur: false,
-        focus: true,
-        reusable: false,
-        performanceProfile: "balanced",
-      });
-      if (pinWin?.label) {
-        await ctx.lukit.window
-          .setAlwaysOnTop(true, { label: pinWin.label, aboveTaskbar: true })
-          .catch(() => {});
-      }
       await ctx.closeOverlay();
     } catch (err) {
       ctx.showToast(`贴图失败：${err instanceof Error ? err.message : String(err)}`, 2400);
@@ -365,8 +335,12 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
 
   async function runOcrOnSelection(): Promise<void> {
     if (!ctx.getSelection() || ocrLoading) return;
-    const c = compositeSelectionCanvas();
-    if (!c) return;
+    const zeroCopy = canUseZeroCopyFrame();
+    const getCanvas = () => {
+      const c = compositeSelectionCanvas();
+      if (!c) throw new Error("选区无效");
+      return c;
+    };
 
     ocrLoading = true;
     const settings = ctx.getSettings();
@@ -384,7 +358,9 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
     }
 
     try {
-      const res = await smartOcrRecognize(ctx.lukit, c);
+      const res = await smartOcrRecognize(ctx.lukit, getCanvas, {
+        zeroCopyFrame: zeroCopy,
+      });
       ocrLoading = false;
       const text = (res.text || "").trim();
       if (silentMode) {
@@ -421,9 +397,6 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
     }
   }
 
-  /**
-   * 统一启动独立悬浮控制条（长截图 / GIF&MP4 录屏），消除重复的显示器边界计算与窗口清理逻辑
-   */
   async function launchLiveHud(mode: "long" | "gif"): Promise<void> {
     const selection = ctx.getSelection();
     if (!selection) return;
@@ -437,27 +410,19 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
       w: pr.w,
       h: pr.h,
     };
-    const cx = absRect.x + absRect.w / 2;
-    const cy = absRect.y + absRect.h / 2;
-    const matchedDisplay =
-      session?.displays && session.displays.length > 0
-        ? (session.displays.find(
-            (d) => cx >= d.x && cx < d.x + d.width && cy >= d.y && cy < d.y + d.height
-          ) ?? session.displays[0])
-        : null;
-    const monPhys = matchedDisplay
-      ? { x: matchedDisplay.x, y: matchedDisplay.y, w: matchedDisplay.width, h: matchedDisplay.height }
-      : {
-          x: session?.virtualX ?? 0,
-          y: session?.virtualY ?? 0,
-          w: session?.width ?? Math.max(1920, absRect.w),
-          h: session?.height ?? Math.max(1080, absRect.h),
-        };
-    const sf =
-      (matchedDisplay?.scaleFactor && matchedDisplay.scaleFactor > 0 ? matchedDisplay.scaleFactor : 0) ||
-      (session?.scaleFactor && session.scaleFactor > 0 ? session.scaleFactor : 0) ||
-      window.devicePixelRatio ||
-      1;
+
+    const hudBounds = computeHudBoundsForRect(
+      absRect,
+      mode,
+      session?.displays ?? [],
+      session?.scaleFactor ?? 1,
+      {
+        x: session?.virtualX ?? 0,
+        y: session?.virtualY ?? 0,
+        width: session?.width ?? Math.max(1920, absRect.w),
+        height: session?.height ?? Math.max(1080, absRect.h),
+      }
+    );
 
     const selfLabel = ctx.getSelfLabel();
     try {
@@ -475,30 +440,13 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
       // ignore
     }
 
-    const hudCssW = mode === "gif" ? 650 : 620;
-    const hudCssH = 46;
-    const hudPhysW = Math.round(hudCssW * sf);
-    const hudPhysH = Math.round(hudCssH * sf);
-    const pad = Math.round(10 * sf);
-
-    const hudAbsX = Math.max(
-      monPhys.x + pad,
-      Math.min(monPhys.x + monPhys.w - hudPhysW - pad, absRect.x)
-    );
-    const hudAbsY =
-      absRect.y - hudPhysH - pad >= monPhys.y + 4
-        ? absRect.y - hudPhysH - pad
-        : absRect.y + absRect.h + pad + hudPhysH <= monPhys.y + monPhys.h - 4
-          ? absRect.y + absRect.h + pad
-          : monPhys.y + pad;
-
     const hashParams = new URLSearchParams({
       ...(mode === "gif" ? { mode: "gif" } : {}),
       x: String(absRect.x),
       y: String(absRect.y),
       w: String(absRect.w),
       h: String(absRect.h),
-      sf: String(sf),
+      sf: String(hudBounds.scaleFactor),
     });
 
     try {
@@ -507,8 +455,8 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         instanceId: "hud",
         entry: `long-hud.html#${hashParams.toString()}`,
         mode: "custom",
-        width: hudCssW,
-        height: hudCssH,
+        width: getHudCssWidth(mode),
+        height: HUD_CSS_HEIGHT,
         transparent: true,
         decorations: false,
         alwaysOnTop: true,
@@ -526,10 +474,10 @@ export function createOverlayExporter(ctx: OverlayExportContext) {
         await ctx.lukit.window
           .setBounds({
             label: hudInfo.label,
-            x: hudAbsX,
-            y: hudAbsY,
-            width: hudPhysW,
-            height: hudPhysH,
+            x: hudBounds.x,
+            y: hudBounds.y,
+            width: hudBounds.w,
+            height: hudBounds.h,
             unit: "physical",
           })
           .catch(() => {});

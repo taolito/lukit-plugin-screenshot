@@ -34,35 +34,6 @@ interface ScreenshotCoreExports {
     rh: number,
     radius: number
   ): void;
-  rotate_90_cw(srcPtr: number, w: number, h: number, dstPtr: number): void;
-  flip_horizontal(ptr: number, w: number, h: number): void;
-  find_vertical_overlap(
-    prevPtr: number,
-    w: number,
-    prevH: number,
-    nextPtr: number,
-    nextH: number,
-    minOverlap: number,
-    maxOverlap: number
-  ): number;
-  stitch_vertical(
-    topPtr: number,
-    w: number,
-    topH: number,
-    botPtr: number,
-    botH: number,
-    overlap: number,
-    outPtr: number
-  ): number;
-  find_horizontal_overlap(
-    prevPtr: number,
-    prevW: number,
-    h: number,
-    nextPtr: number,
-    nextW: number,
-    minOverlap: number,
-    maxOverlap: number
-  ): number;
   find_vertical_overlap_bidirectional(
     prevPtr: number,
     w: number,
@@ -83,19 +54,11 @@ interface ScreenshotCoreExports {
     maxOverlap: number,
     dirMode: number
   ): number;
-  stitch_horizontal(
-    leftPtr: number,
-    leftW: number,
-    h: number,
-    rightPtr: number,
-    rightW: number,
-    overlap: number,
-    outPtr: number
-  ): number;
   gif_begin(width: number, height: number): number;
   gif_add_frame(rgbaPtr: number, byteLen: number, delayCs: number): number;
   gif_finish(): number;
   gif_output_ptr(): number;
+  gif_clear_output?(): void;
 }
 
 export const VISUAL_KIND_EDGE = 0;
@@ -132,12 +95,15 @@ export async function loadWasmCore(): Promise<ScreenshotCoreExports> {
     const { instance } = await WebAssembly.instantiate(bytes, {});
     loadedCore = instance.exports as unknown as ScreenshotCoreExports;
     return loadedCore;
-  })();
+  })().catch((err) => {
+    wasmPromise = null;
+    throw err;
+  });
   return wasmPromise;
 }
 
-/** 初始化 Rust WASM 视觉区域识别引擎（截屏打开时调用 1 次） */
-export async function wasmRegionInit(
+/** 初始化 Rust WASM 视觉区域识别引擎（主线程兜底路径） */
+async function wasmRegionInit(
   rgba: Uint8ClampedArray | Uint8Array,
   width: number,
   height: number
@@ -158,8 +124,8 @@ export async function wasmRegionInit(
   }
 }
 
-/** 同步零分配探测物理坐标 (px, py) 下的嵌套视觉区域（耗时 < 0.6ms） */
-export function wasmDetectVisualRegionsSync(
+/** 同步零分配探测物理坐标 (px, py) 下的嵌套视觉区域（主线程兜底路径） */
+function wasmDetectVisualRegionsSync(
   px: number,
   py: number,
   bounds: { x: number; y: number; w: number; h: number }
@@ -192,7 +158,7 @@ export function wasmDetectVisualRegionsSync(
   return out;
 }
 
-export function wasmRegionFree(): void {
+function wasmRegionFree(): void {
   if (!loadedCore) return;
   loadedCore.region_free();
   if (regionOutPtr !== 0) {
@@ -201,150 +167,33 @@ export function wasmRegionFree(): void {
   }
 }
 
-export async function wasmApplyMosaic(
-  imageData: ImageData,
+/** 在指定 RGBA 缓冲内原地执行马赛克或高斯模糊，省去额外 ImageData 拷贝分配 */
+export async function wasmApplyFilterInPlace(
+  kind: "mosaic" | "blur",
+  rgba: Uint8ClampedArray,
+  imgW: number,
+  imgH: number,
   rect: { x: number; y: number; w: number; h: number },
-  blockSize = 12
-): Promise<ImageData> {
+  strength: number
+): Promise<void> {
   const core = await loadWasmCore();
-  const len = imageData.data.byteLength;
+  const len = rgba.byteLength;
   const ptr = core.wasm_alloc(len);
+  if (!ptr) return;
   try {
-    new Uint8Array(core.memory.buffer, ptr, len).set(imageData.data);
-    core.apply_mosaic(
-      ptr,
-      imageData.width,
-      imageData.height,
-      Math.max(0, Math.round(rect.x)),
-      Math.max(0, Math.round(rect.y)),
-      Math.max(1, Math.round(rect.w)),
-      Math.max(1, Math.round(rect.h)),
-      Math.max(2, Math.round(blockSize))
-    );
-    const out = new Uint8ClampedArray(len);
-    out.set(new Uint8Array(core.memory.buffer, ptr, len));
-    return new ImageData(out, imageData.width, imageData.height);
+    new Uint8Array(core.memory.buffer, ptr, len).set(rgba);
+    const rx = Math.max(0, Math.round(rect.x));
+    const ry = Math.max(0, Math.round(rect.y));
+    const rw = Math.max(1, Math.round(rect.w));
+    const rh = Math.max(1, Math.round(rect.h));
+    if (kind === "mosaic") {
+      core.apply_mosaic(ptr, imgW, imgH, rx, ry, rw, rh, Math.max(2, Math.round(strength)));
+    } else {
+      core.apply_blur(ptr, imgW, imgH, rx, ry, rw, rh, Math.max(1, Math.round(strength)));
+    }
+    rgba.set(new Uint8Array(core.memory.buffer, ptr, len));
   } finally {
     core.wasm_dealloc(ptr, len);
-  }
-}
-
-export async function wasmApplyBlur(
-  imageData: ImageData,
-  rect: { x: number; y: number; w: number; h: number },
-  radius = 8
-): Promise<ImageData> {
-  const core = await loadWasmCore();
-  const len = imageData.data.byteLength;
-  const ptr = core.wasm_alloc(len);
-  try {
-    new Uint8Array(core.memory.buffer, ptr, len).set(imageData.data);
-    core.apply_blur(
-      ptr,
-      imageData.width,
-      imageData.height,
-      Math.max(0, Math.round(rect.x)),
-      Math.max(0, Math.round(rect.y)),
-      Math.max(1, Math.round(rect.w)),
-      Math.max(1, Math.round(rect.h)),
-      Math.max(1, Math.round(radius))
-    );
-    const out = new Uint8ClampedArray(len);
-    out.set(new Uint8Array(core.memory.buffer, ptr, len));
-    return new ImageData(out, imageData.width, imageData.height);
-  } finally {
-    core.wasm_dealloc(ptr, len);
-  }
-}
-
-export async function wasmRotate90Cw(imageData: ImageData): Promise<ImageData> {
-  const core = await loadWasmCore();
-  const len = imageData.data.byteLength;
-  const srcPtr = core.wasm_alloc(len);
-  const dstPtr = core.wasm_alloc(len);
-  try {
-    new Uint8Array(core.memory.buffer, srcPtr, len).set(imageData.data);
-    core.rotate_90_cw(srcPtr, imageData.width, imageData.height, dstPtr);
-    const out = new Uint8ClampedArray(len);
-    out.set(new Uint8Array(core.memory.buffer, dstPtr, len));
-    return new ImageData(out, imageData.height, imageData.width);
-  } finally {
-    core.wasm_dealloc(srcPtr, len);
-    core.wasm_dealloc(dstPtr, len);
-  }
-}
-
-export async function wasmFlipHorizontal(imageData: ImageData): Promise<ImageData> {
-  const core = await loadWasmCore();
-  const len = imageData.data.byteLength;
-  const ptr = core.wasm_alloc(len);
-  try {
-    new Uint8Array(core.memory.buffer, ptr, len).set(imageData.data);
-    core.flip_horizontal(ptr, imageData.width, imageData.height);
-    const out = new Uint8ClampedArray(len);
-    out.set(new Uint8Array(core.memory.buffer, ptr, len));
-    return new ImageData(out, imageData.width, imageData.height);
-  } finally {
-    core.wasm_dealloc(ptr, len);
-  }
-}
-
-export async function wasmFindVerticalOverlap(
-  prevRgba: Uint8Array | Uint8ClampedArray,
-  width: number,
-  prevH: number,
-  nextRgba: Uint8Array | Uint8ClampedArray,
-  nextH: number,
-  minOverlap = 16,
-  maxOverlap = Math.floor(Math.min(prevH, nextH) * 0.88)
-): Promise<number> {
-  const core = await loadWasmCore();
-  const prevPtr = core.wasm_alloc(prevRgba.byteLength);
-  const nextPtr = core.wasm_alloc(nextRgba.byteLength);
-  try {
-    new Uint8Array(core.memory.buffer, prevPtr, prevRgba.byteLength).set(prevRgba);
-    new Uint8Array(core.memory.buffer, nextPtr, nextRgba.byteLength).set(nextRgba);
-    return core.find_vertical_overlap(
-      prevPtr,
-      width,
-      prevH,
-      nextPtr,
-      nextH,
-      Math.max(4, minOverlap),
-      Math.max(minOverlap + 1, maxOverlap)
-    );
-  } finally {
-    core.wasm_dealloc(prevPtr, prevRgba.byteLength);
-    core.wasm_dealloc(nextPtr, nextRgba.byteLength);
-  }
-}
-
-export async function wasmStitchVertical(
-  topRgba: Uint8Array | Uint8ClampedArray,
-  width: number,
-  topH: number,
-  botRgba: Uint8Array | Uint8ClampedArray,
-  botH: number,
-  overlap: number
-): Promise<{ rgba: Uint8ClampedArray; height: number }> {
-  const core = await loadWasmCore();
-  const ov = Math.min(Math.max(0, overlap), topH, botH);
-  const outH = topH + botH - ov;
-  const outLen = width * outH * 4;
-  const topPtr = core.wasm_alloc(topRgba.byteLength);
-  const botPtr = core.wasm_alloc(botRgba.byteLength);
-  const outPtr = core.wasm_alloc(outLen);
-  try {
-    new Uint8Array(core.memory.buffer, topPtr, topRgba.byteLength).set(topRgba);
-    new Uint8Array(core.memory.buffer, botPtr, botRgba.byteLength).set(botRgba);
-    const actualH = core.stitch_vertical(topPtr, width, topH, botPtr, botH, ov, outPtr);
-    const out = new Uint8ClampedArray(width * actualH * 4);
-    out.set(new Uint8Array(core.memory.buffer, outPtr, out.byteLength));
-    return { rgba: out, height: actualH };
-  } finally {
-    core.wasm_dealloc(topPtr, topRgba.byteLength);
-    core.wasm_dealloc(botPtr, botRgba.byteLength);
-    core.wasm_dealloc(outPtr, outLen);
   }
 }
 
@@ -370,68 +219,16 @@ export async function wasmEncodeGif(
   }
   const totalBytes = core.gif_finish();
   if (totalBytes === 0) {
+    core.gif_clear_output?.();
     throw new Error("GIF encoder produced empty output");
   }
-  const outPtr = core.gif_output_ptr();
-  const result = new Uint8Array(totalBytes);
-  result.set(new Uint8Array(core.memory.buffer, outPtr, totalBytes));
-  return result;
-}
-
-
-export async function wasmFindHorizontalOverlap(
-  prev: Uint8ClampedArray,
-  prevW: number,
-  h: number,
-  next: Uint8ClampedArray,
-  nextW: number,
-  minOverlap?: number,
-  maxOverlap?: number
-): Promise<number> {
-  const core = await loadWasmCore();
-  const pLen = prev.byteLength;
-  const nLen = next.byteLength;
-  const pPtr = core.wasm_alloc(pLen);
-  const nPtr = core.wasm_alloc(nLen);
   try {
-    new Uint8Array(core.memory.buffer, pPtr, pLen).set(prev);
-    new Uint8Array(core.memory.buffer, nPtr, nLen).set(next);
-    const minOv = minOverlap ?? Math.max(12, Math.floor(Math.min(prevW, nextW) * 0.08));
-    const maxOv = maxOverlap ?? Math.max(minOv + 1, Math.min(prevW, nextW) - 10);
-    return core.find_horizontal_overlap(pPtr, prevW, h, nPtr, nextW, minOv, maxOv);
+    const outPtr = core.gif_output_ptr();
+    const result = new Uint8Array(totalBytes);
+    result.set(new Uint8Array(core.memory.buffer, outPtr, totalBytes));
+    return result;
   } finally {
-    core.wasm_dealloc(pPtr, pLen);
-    core.wasm_dealloc(nPtr, nLen);
-  }
-}
-
-export async function wasmStitchHorizontal(
-  left: Uint8ClampedArray,
-  leftW: number,
-  h: number,
-  right: Uint8ClampedArray,
-  rightW: number,
-  overlap: number
-): Promise<{ rgba: Uint8ClampedArray; width: number }> {
-  const core = await loadWasmCore();
-  const outW = leftW + rightW - overlap;
-  const lLen = left.byteLength;
-  const rLen = right.byteLength;
-  const oLen = outW * h * 4;
-  const lPtr = core.wasm_alloc(lLen);
-  const rPtr = core.wasm_alloc(rLen);
-  const oPtr = core.wasm_alloc(oLen);
-  try {
-    new Uint8Array(core.memory.buffer, lPtr, lLen).set(left);
-    new Uint8Array(core.memory.buffer, rPtr, rLen).set(right);
-    const finalW = core.stitch_horizontal(lPtr, leftW, h, rPtr, rightW, overlap, oPtr);
-    const out = new Uint8ClampedArray(finalW * h * 4);
-    out.set(new Uint8Array(core.memory.buffer, oPtr, out.byteLength));
-    return { rgba: out, width: finalW };
-  } finally {
-    core.wasm_dealloc(lPtr, lLen);
-    core.wasm_dealloc(rPtr, rLen);
-    core.wasm_dealloc(oPtr, oLen);
+    core.gif_clear_output?.();
   }
 }
 

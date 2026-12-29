@@ -1,19 +1,44 @@
-import type { LukitClient } from "@taolito/lukit-plugin-sdk";
+import type { DesktopWindowInfo, LukitClient } from "@taolito/lukit-plugin-sdk";
 import type { CaptureSessionPayload, DisplayBounds } from "../sdk";
 import { captureScreenWithProbe } from "../ui-probe";
+import { IGNORED_PROCESS_NAMES, IGNORED_WINDOW_TITLES } from "./types";
 
-export function waitTwoAnimationFrames(timeoutMs = 60): Promise<void> {
+/**
+ * 确定性等待透明清空帧提交至 WebView2/DWM 合成交换链：
+ * - 页面不可见时立即返回，不空等；
+ * - 可见时等待双 rAF 提交，并在期间页面转隐藏时立刻取消并结束（无 setTimeout 盲等）。
+ */
+export function waitForCompositorCommit(): Promise<void> {
+  if (document.visibilityState !== "visible") {
+    return Promise.resolve();
+  }
   return new Promise((resolve) => {
+    let raf1 = 0;
+    let raf2 = 0;
     let settled = false;
+
     const finish = () => {
       if (settled) return;
       settled = true;
-      window.clearTimeout(timer);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (raf1) window.cancelAnimationFrame(raf1);
+      if (raf2) window.cancelAnimationFrame(raf2);
       resolve();
     };
-    const timer = window.setTimeout(finish, timeoutMs);
-    window.requestAnimationFrame(() => {
-      window.requestAnimationFrame(finish);
+
+    const onVisibilityChange = () => {
+      if (document.visibilityState !== "visible") {
+        finish();
+      }
+    };
+
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    raf1 = window.requestAnimationFrame(() => {
+      raf1 = 0;
+      raf2 = window.requestAnimationFrame(() => {
+        raf2 = 0;
+        finish();
+      });
     });
   });
 }
@@ -49,48 +74,49 @@ export function parseHashMode(): CaptureSessionPayload["mode"] | null {
   return null;
 }
 
-export function decodeFreshCachedSession(
-  blob: { exists: boolean; base64?: string },
-  maxAgeMs = 15000
-): CaptureSessionPayload | null {
-  if (!blob.exists || !blob.base64) return null;
-  try {
-    const decoded = new TextDecoder().decode(
-      Uint8Array.from(atob(blob.base64), (c) => c.charCodeAt(0))
-    );
-    const parsed = JSON.parse(decoded) as CaptureSessionPayload;
-    if (
-      parsed &&
-      typeof parsed.sessionId === "string" &&
-      typeof parsed.frameUrl === "string" &&
-      Date.now() - (parsed.createdAt || 0) < maxAgeMs
-    ) {
-      return parsed;
-    }
-  } catch {
-    return null;
-  }
-  return null;
+export function filterVisibleWindows(list: DesktopWindowInfo[]): DesktopWindowInfo[] {
+  return list.filter((w) => {
+    const titleLower = (w.title || "").trim().toLowerCase();
+    const procLower = (w.processName || "").trim().toLowerCase();
+    if (IGNORED_WINDOW_TITLES.has(titleLower)) return false;
+    if (IGNORED_PROCESS_NAMES.has(procLower)) return false;
+    return w.bounds.width >= 24 && w.bounds.height >= 24;
+  });
 }
 
-export async function captureSelfSession(
+export interface CreateCaptureSessionOptions {
+  mode?: CaptureSessionPayload["mode"];
+  prefix?: string;
+  hideWindow?: boolean;
+  hideDelayMs?: number;
+  includeInitialElement?: boolean;
+  preloadUiSnapshot?: boolean;
+  includeWindows?: boolean;
+}
+
+/**
+ * 统一创建零拷贝截图会话（供 main.ts 与 overlay.ts 复用）：
+ * - 并行拉取屏幕零拷贝帧（含 P0-1 初始元素/光标/P1 快照预热）与桌面可见窗口列表；
+ * - 优先复用 screen.capture 已带回的 displays/bounds，省去冗余 listDisplays IPC。
+ */
+export async function createCaptureSession(
   lukit: LukitClient,
-  mode: CaptureSessionPayload["mode"] = "capture",
-  probeOpts?: {
-    includeInitialElement?: boolean;
-    preloadUiSnapshot?: boolean;
-  }
+  opts?: CreateCaptureSessionOptions
 ): Promise<CaptureSessionPayload> {
-  const includeInitialElement = probeOpts?.includeInitialElement ?? true;
-  const preloadUiSnapshot = probeOpts?.preloadUiSnapshot ?? true;
-  const [displaysRes, capture] = await Promise.all([
-    lukit.screen.listDisplays(),
+  const mode = opts?.mode ?? "capture";
+  const prefix = opts?.prefix ?? "cap";
+  const includeInitialElement = opts?.includeInitialElement ?? true;
+  const preloadUiSnapshot = opts?.preloadUiSnapshot ?? true;
+  const includeWindows = opts?.includeWindows ?? true;
+
+  const [capture, windowsRes] = await Promise.all([
     captureScreenWithProbe(lukit, {
       target: "virtual",
       format: "raw_rgba",
       encoding: "frame",
-      hideWindow: false,
+      hideWindow: opts?.hideWindow ?? false,
       restoreWindow: false,
+      ...(opts?.hideDelayMs !== undefined ? { hideDelayMs: opts.hideDelayMs } : {}),
       includeInitialElement,
       includeAncestors: includeInitialElement,
       includeSiblings: includeInitialElement,
@@ -100,12 +126,31 @@ export async function captureSelfSession(
       timeBudgetMs: 45,
       preloadUiSnapshot,
     }),
+    includeWindows
+      ? lukit.screen.listWindows({ includeMinimized: false }).catch(() => ({ windows: [] }))
+      : Promise.resolve({ windows: [] as DesktopWindowInfo[] }),
   ]);
+
   if (!capture.frameId || !capture.frameUrl) {
     throw new Error("宿主未返回零拷贝截屏帧");
   }
-  const vb = displaysRes.virtualBounds;
-  const displays: DisplayBounds[] = (displaysRes.displays ?? []).map((d) => ({
+
+  let rawDisplays = capture.displays;
+  let virtualX = capture.bounds?.x ?? 0;
+  let virtualY = capture.bounds?.y ?? 0;
+  let fallbackCursor: { x: number; y: number } | null = null;
+
+  if (!rawDisplays || rawDisplays.length === 0) {
+    const displaysRes = await lukit.screen.listDisplays().catch(() => null);
+    if (displaysRes) {
+      rawDisplays = displaysRes.displays;
+      virtualX = displaysRes.virtualBounds?.x ?? virtualX;
+      virtualY = displaysRes.virtualBounds?.y ?? virtualY;
+      fallbackCursor = displaysRes.cursor ?? null;
+    }
+  }
+
+  const displays: DisplayBounds[] = (rawDisplays ?? []).map((d) => ({
     id: d.id,
     x: d.bounds.x,
     y: d.bounds.y,
@@ -115,18 +160,19 @@ export async function captureSelfSession(
     isPrimary: Boolean(d.isPrimary),
   }));
   const primary = displays.find((d) => d.isPrimary) ?? displays[0];
+
   return {
-    sessionId: `self-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    sessionId: `${prefix}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
     frameId: capture.frameId,
     frameUrl: capture.frameUrl,
     width: capture.width,
     height: capture.height,
-    virtualX: vb?.x ?? 0,
-    virtualY: vb?.y ?? 0,
-    scaleFactor: primary?.scaleFactor ?? window.devicePixelRatio ?? 1,
+    virtualX,
+    virtualY,
+    scaleFactor: primary?.scaleFactor ?? capture.scaleFactor ?? window.devicePixelRatio ?? 1,
     displays,
-    windows: [],
-    cursor: capture.cursor ?? displaysRes.cursor ?? null,
+    windows: filterVisibleWindows(windowsRes.windows ?? []),
+    cursor: capture.cursor ?? fallbackCursor,
     initialElement: capture.initialElement,
     uiSnapshotPreloading: capture.uiSnapshotPreloading,
     mode,

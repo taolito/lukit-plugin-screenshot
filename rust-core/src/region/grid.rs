@@ -16,15 +16,20 @@ impl RegionDetector {
         let total_ds_area = n.max(1);
 
         // --- Pass A: 8-connected Edge-Contour CCL ---
-        // Captures closed cards, rounded cards, dialogs, buttons, images, inputs—even with dense text inside!
-        let mut visited = vec![0u8; n];
+        // Reuse self.visit_stamp (eliminates a separate full-screen visited buffer allocation).
+        self.stamp_seq = self.stamp_seq.wrapping_add(1);
+        if self.stamp_seq == 0 {
+            self.visit_stamp.fill(0);
+            self.stamp_seq = 1;
+        }
+        let stamp_a = self.stamp_seq;
         self.queue.clear();
 
         for start in 0..n {
-            if edge_mask[start] == 0 || visited[start] != 0 {
+            if edge_mask[start] == 0 || self.visit_stamp[start] == stamp_a {
                 continue;
             }
-            visited[start] = 1;
+            self.visit_stamp[start] = stamp_a;
             self.queue.clear();
             self.queue.push(start as u32);
 
@@ -55,8 +60,8 @@ impl RegionDetector {
                     let nrow = ny * self.ds_w;
                     for nx in x0..=x1 {
                         let nidx = nrow + nx;
-                        if edge_mask[nidx] != 0 && visited[nidx] == 0 {
-                            visited[nidx] = 1;
+                        if edge_mask[nidx] != 0 && self.visit_stamp[nidx] != stamp_a {
+                            self.visit_stamp[nidx] = stamp_a;
                             self.queue.push(nidx as u32);
                         }
                     }
@@ -100,12 +105,18 @@ impl RegionDetector {
 
         // --- Pass B: 4-connected Edge-Bounded Interior-Face CCL ---
         // Captures docked sidebars, split panes, headers, and adjacent cards sharing a 1px divider!
-        visited.fill(0);
+        self.stamp_seq = self.stamp_seq.wrapping_add(1);
+        if self.stamp_seq == 0 {
+            self.visit_stamp.fill(0);
+            self.stamp_seq = 1;
+        }
+        let stamp_b = self.stamp_seq;
+
         for start in 0..n {
-            if edge_mask[start] != 0 || visited[start] != 0 {
+            if edge_mask[start] != 0 || self.visit_stamp[start] == stamp_b {
                 continue;
             }
-            visited[start] = 1;
+            self.visit_stamp[start] = stamp_b;
             self.queue.clear();
             self.queue.push(start as u32);
 
@@ -130,29 +141,29 @@ impl RegionDetector {
 
                 if x > 0 {
                     let nidx = idx - 1;
-                    if edge_mask[nidx] == 0 && visited[nidx] == 0 {
-                        visited[nidx] = 1;
+                    if edge_mask[nidx] == 0 && self.visit_stamp[nidx] != stamp_b {
+                        self.visit_stamp[nidx] = stamp_b;
                         self.queue.push(nidx as u32);
                     }
                 }
                 if x + 1 < self.ds_w {
                     let nidx = idx + 1;
-                    if edge_mask[nidx] == 0 && visited[nidx] == 0 {
-                        visited[nidx] = 1;
+                    if edge_mask[nidx] == 0 && self.visit_stamp[nidx] != stamp_b {
+                        self.visit_stamp[nidx] = stamp_b;
                         self.queue.push(nidx as u32);
                     }
                 }
                 if y > 0 {
                     let nidx = idx - self.ds_w;
-                    if edge_mask[nidx] == 0 && visited[nidx] == 0 {
-                        visited[nidx] = 1;
+                    if edge_mask[nidx] == 0 && self.visit_stamp[nidx] != stamp_b {
+                        self.visit_stamp[nidx] = stamp_b;
                         self.queue.push(nidx as u32);
                     }
                 }
                 if y + 1 < self.ds_h {
                     let nidx = idx + self.ds_w;
-                    if edge_mask[nidx] == 0 && visited[nidx] == 0 {
-                        visited[nidx] = 1;
+                    if edge_mask[nidx] == 0 && self.visit_stamp[nidx] != stamp_b {
+                        self.visit_stamp[nidx] = stamp_b;
                         self.queue.push(nidx as u32);
                     }
                 }
@@ -247,6 +258,9 @@ impl RegionDetector {
             }
         }
 
+        // Release temporary full-screen BFS queue surge from Pass B (keep modest 64K capacity for detect_at)
+        self.queue.clear();
+        self.queue.shrink_to(65536);
         self.precomputed = deduped;
     }
 

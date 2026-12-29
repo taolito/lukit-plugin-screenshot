@@ -2,8 +2,8 @@ import type {
   DesktopWindowInfo,
   ElementRectInfo,
   LukitClient,
-  UiElementRole,
 } from "@taolito/lukit-plugin-sdk";
+import { createLatestRunner } from "../async-queue";
 import type { CaptureSessionPayload, PluginSettings } from "../sdk";
 import {
   getRoleSemanticTier,
@@ -18,7 +18,6 @@ import {
   uiProbeInspectAt,
   type ProbedElementRectInfo,
 } from "../ui-probe";
-
 import {
   VISUAL_KIND_EDGE,
   VISUAL_KIND_FLOOD,
@@ -56,95 +55,196 @@ export interface SmartSnapContext {
   scheduleFrame: (opts: { selection?: boolean; badge?: boolean }) => void;
 }
 
+interface VisualQueryJob {
+  cssX: number;
+  cssY: number;
+  physX: number;
+  physY: number;
+  bounds: { x: number; y: number; w: number; h: number };
+  preserveLevel: boolean;
+  loadSeq: number;
+}
+
+interface HitTestJob {
+  absX: number;
+  absY: number;
+  loadSeq: number;
+}
+
+interface DeepInspectJob {
+  cssX: number;
+  cssY: number;
+  absX: number;
+  absY: number;
+  loadSeq: number;
+}
+
 export function createSmartSnapController(ctx: SmartSnapContext) {
   let regionStack: SnapCandidate[] = [];
   let regionLevelIdx = 0;
   let hoverSnapRect: Rect | null = null;
   let hoverSnapLabel = "";
-  let uiaCacheRect: Rect | null = null;
   let initialElement: ElementRectInfo | null = null;
-
-  // P1 宿主内存空间索引（IndexedUiSnapshot）单槽 latest-wins 查询队列
-  let hitTestSeq = 0;
-  let hitTestInFlight = false;
-  let pendingHitTest: { cssX: number; cssY: number; absX: number; absY: number } | null = null;
-  let lastHitTestPos = { x: -9999, y: -9999 };
 
   let cachedVisualRects: VisualRegionRect[] = [];
   let cachedVisualPos = { x: -9999, y: -9999 };
-  let visualQuerySeq = 0;
-  let visualQueryInFlight = false;
-  let pendingVisualQuery: {
-    cssX: number;
-    cssY: number;
-    physX: number;
-    physY: number;
-    bounds: { x: number; y: number; w: number; h: number };
-    preserveLevel: boolean;
-  } | null = null;
-
   let lastVisualQueryPos = { x: -9999, y: -9999 };
-  let lastMovePos = { x: -9999, y: -9999 };
-  let lastMoveAt = 0;
-  let settleSnapTimer: number | null = null;
-  let inspectSeq = 0;
-  let lastInspectAt = 0;
+  let lastHitTestPos = { x: -9999, y: -9999 };
   let lastInspectCursor = { x: -9999, y: -9999 };
-  let inspectDebounceTimer: number | null = null;
+
   let lockedSnapCandidate: SnapCandidate | null = null;
-  let expansionHysteresisTimer: number | null = null;
-  let visualWaitTimer: number | null = null;
-  let pendingExpansionCommit: { stack: SnapCandidate[]; levelIdx: number } | null = null;
   let userLockedLevel = false;
   let initialRevealPos: { x: number; y: number } | null = null;
   let stationaryUpgradedOnce = false;
+  let deferredCoarseWindowJump = false;
 
-  function clearSnapDeferTimers(): void {
-    if (expansionHysteresisTimer) {
-      window.clearTimeout(expansionHysteresisTimer);
-      expansionHysteresisTimer = null;
+  // 1) Web Worker 视觉区域单槽 latest-wins 队列
+  const visualRunner = createLatestRunner<VisualQueryJob>(async (job, isStale) => {
+    if (!ctx.isWasmRegionReady() || ctx.getPhase() !== "idle" || job.loadSeq !== ctx.getSessionLoadSeq()) {
+      return;
     }
-    if (visualWaitTimer) {
-      window.clearTimeout(visualWaitTimer);
-      visualWaitTimer = null;
+    const rects = await wasmDetectVisualRegionsAsync(job.physX, job.physY, job.bounds);
+    if (isStale() || job.loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") {
+      return;
     }
-    pendingExpansionCommit = null;
+    cachedVisualRects = rects;
+    cachedVisualPos = { x: job.cssX, y: job.cssY };
+    const cp = ctx.getCursorPos();
+    rebuildRegionStack(cp.x, cp.y, job.preserveLevel || userLockedLevel, true);
+  });
+
+  // 2) 常驻 UIA 工作线程实时单点下钻单槽 latest-wins 队列（替代多档 setTimeout 防抖）
+  const inspectRunner = createLatestRunner<DeepInspectJob>(async (job, isStale) => {
+    if (ctx.getPhase() !== "idle" || job.loadSeq !== ctx.getSessionLoadSeq()) {
+      return;
+    }
+    lastInspectCursor = { x: job.cssX, y: job.cssY };
+    const res = await uiProbeInspectAt(ctx.lukit, job.absX, job.absY, {
+      includeAncestors: true,
+      includeSiblings: true,
+      maxAncestors: 24,
+      maxSiblings: 64,
+      maxDepth: 48,
+      timeBudgetMs: 45,
+      latestWins: true,
+    });
+    if (job.loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") {
+      return;
+    }
+    const elem = res?.element;
+    const b = elem?.bounds;
+    if (!elem || !b || b.width < 8 || b.height < 8) return;
+
+    const curIdx = ctx.getUiTreeIndex();
+    const curPos = ctx.getCursorPos();
+    if (curIdx?.hasWindows) {
+      const changed = curIdx.ingestInspectElementResult(job.absX, job.absY, elem, true);
+      if (changed > 0) {
+        rebuildRegionStack(curPos.x, curPos.y, false, true);
+      }
+    } else if (!isStale()) {
+      initialElement = elem;
+      rebuildRegionStack(curPos.x, curPos.y, false, true);
+    }
+  });
+
+  // 3) 宿主 P1 内存空间索引（IndexedUiSnapshot）单槽 latest-wins 查询队列
+  const hitTestRunner = createLatestRunner<HitTestJob>(async (job, isStale) => {
+    if (
+      ctx.getPhase() !== "idle" ||
+      !ctx.isHostUiSnapshotActive() ||
+      job.loadSeq !== ctx.getSessionLoadSeq()
+    ) {
+      return;
+    }
+    const res = await uiProbeHitTest(ctx.lukit, job.absX, job.absY, {
+      includeAncestors: true,
+      includeSiblings: true,
+      maxAncestors: 24,
+      maxSiblings: 48,
+      fallbackToUia: false,
+    });
+    if (isStale() || job.loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") {
+      return;
+    }
+
+    const curPos = ctx.getCursorPos();
+    const curIdx = ctx.getUiTreeIndex();
+    let hitIsAtomicLeaf = false;
+    let hitIsFineSemantic = false;
+    let didRebuild = false;
+
+    if (res?.hit && res.element) {
+      const hitRole = normalizeUiRole(res.element.role, res.element.controlTypeId, "unknown");
+      const hb = res.element.bounds;
+      hitIsAtomicLeaf = Boolean(hb && isCompactAtomicLeaf(hitRole, hb.width, hb.height));
+      hitIsFineSemantic = getRoleSemanticTier(hitRole) === 2 || hitRole === "text";
+
+      if (curIdx?.hasWindows) {
+        const changed = curIdx.ingestInspectElementResult(job.absX, job.absY, res.element, false);
+        if (changed > 0) {
+          deferredCoarseWindowJump = false;
+          rebuildRegionStack(curPos.x, curPos.y, false, true);
+          didRebuild = true;
+        }
+      } else {
+        deferredCoarseWindowJump = false;
+        initialElement = res.element;
+        rebuildRegionStack(curPos.x, curPos.y, false, true);
+        didRebuild = true;
+      }
+    }
+
+    // 若之前因等待 <1ms 快照 hitTest 而暂缓了粗粒度窗口跳变，无论本次命中与否都在此确定性收敛提交
+    if (deferredCoarseWindowJump && !didRebuild) {
+      deferredCoarseWindowJump = false;
+      rebuildRegionStack(curPos.x, curPos.y, false, true);
+    }
+
+    // 快照命中紧凑原子叶子时免 COM 往返；命中语义行/链接时在位移 >= 6px 下探测内部子控件；
+    // 未命中或仅命中粗粒度容器时立即入队单槽 UIA 下钻（事件驱动，无 setTimeout 延迟）。
+    if (!hitIsAtomicLeaf) {
+      const movedEnough =
+        !hitIsFineSemantic || Math.hypot(curPos.x - lastInspectCursor.x, curPos.y - lastInspectCursor.y) >= 6;
+      if (movedEnough) {
+        enqueueDeepInspect(curPos.x, curPos.y);
+      }
+    }
+  });
+
+  function enqueueDeepInspect(cssX: number, cssY: number): void {
+    if (ctx.getPhase() !== "idle") return;
+    if (Math.hypot(cssX - lastInspectCursor.x, cssY - lastInspectCursor.y) < 3) return;
+    const p = ctx.cssToPhys(cssX, cssY);
+    const session = ctx.getSession();
+    inspectRunner.enqueue({
+      cssX,
+      cssY,
+      absX: (session?.virtualX ?? 0) + p.x,
+      absY: (session?.virtualY ?? 0) + p.y,
+      loadSeq: ctx.getSessionLoadSeq(),
+    });
   }
 
   function reset(): void {
-    if (inspectDebounceTimer) {
-      window.clearTimeout(inspectDebounceTimer);
-      inspectDebounceTimer = null;
-    }
-    if (settleSnapTimer) {
-      window.clearTimeout(settleSnapTimer);
-      settleSnapTimer = null;
-    }
-    lastMovePos = { x: -9999, y: -9999 };
-    lastMoveAt = 0;
-    clearSnapDeferTimers();
+    visualRunner.cancel();
+    hitTestRunner.cancel();
+    inspectRunner.cancel();
     lockedSnapCandidate = null;
     userLockedLevel = false;
     initialRevealPos = null;
     stationaryUpgradedOnce = false;
+    deferredCoarseWindowJump = false;
     regionStack = [];
     regionLevelIdx = 0;
     hoverSnapRect = null;
     hoverSnapLabel = "";
-    uiaCacheRect = null;
     initialElement = null;
-    hitTestSeq++;
-    hitTestInFlight = false;
-    pendingHitTest = null;
-    lastHitTestPos = { x: -9999, y: -9999 };
     cachedVisualRects = [];
     cachedVisualPos = { x: -9999, y: -9999 };
-    visualQuerySeq++;
-    visualQueryInFlight = false;
-    pendingVisualQuery = null;
     lastVisualQueryPos = { x: -9999, y: -9999 };
+    lastHitTestPos = { x: -9999, y: -9999 };
     lastInspectCursor = { x: -9999, y: -9999 };
-    inspectSeq++;
   }
 
   function pushUniqueCandidate(
@@ -217,70 +317,21 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
 
   function stepRegionLevel(delta: number): void {
     if (regionStack.length <= 1) return;
-    clearSnapDeferTimers();
     userLockedLevel = true;
     initialRevealPos = null;
     const nextIdx = (regionLevelIdx + delta + regionStack.length) % regionStack.length;
     applyRegionStackLevel(nextIdx);
   }
 
-  function scheduleVisualRegionQuery(
-    cssX: number,
-    cssY: number,
-    physX: number,
-    physY: number,
-    bounds: { x: number; y: number; w: number; h: number },
-    preserveLevel: boolean
-  ): void {
-    if (!ctx.getSettings().smartSnapElements || !ctx.isWasmRegionReady() || ctx.getPhase() !== "idle") return;
-    pendingVisualQuery = { cssX, cssY, physX, physY, bounds, preserveLevel };
-    if (visualQueryInFlight) return;
-
-    const pump = () => {
-      const job = pendingVisualQuery;
-      if (!job || !ctx.isWasmRegionReady() || ctx.getPhase() !== "idle") {
-        visualQueryInFlight = false;
-        pendingVisualQuery = null;
-        return;
-      }
-      pendingVisualQuery = null;
-      visualQueryInFlight = true;
-      const seq = ++visualQuerySeq;
-      const loadSeq = ctx.getSessionLoadSeq();
-      void wasmDetectVisualRegionsAsync(job.physX, job.physY, job.bounds)
-        .then((rects) => {
-          if (seq === visualQuerySeq && loadSeq === ctx.getSessionLoadSeq() && ctx.getPhase() === "idle") {
-            cachedVisualRects = rects;
-            cachedVisualPos = { x: job.cssX, y: job.cssY };
-            if (visualWaitTimer) {
-              window.clearTimeout(visualWaitTimer);
-              visualWaitTimer = null;
-            }
-            const cp = ctx.getCursorPos();
-            rebuildRegionStack(cp.x, cp.y, job.preserveLevel || userLockedLevel, true);
-          }
-        })
-        .catch(() => {})
-        .finally(() => {
-          if (pendingVisualQuery && loadSeq === ctx.getSessionLoadSeq() && ctx.getPhase() === "idle") {
-            pump();
-          } else {
-            visualQueryInFlight = false;
-          }
-        });
-    };
-    pump();
-  }
-
   function rebuildRegionStack(
     cssX: number,
     cssY: number,
     preserveLevel: boolean,
-    skipAsyncVisual = false
+    skipAsyncVisual = false,
+    deferCoarseJumpForHostHitTest = false
   ): void {
     const settings = ctx.getSettings();
     if (!settings.smartSnapWindows) {
-      clearSnapDeferTimers();
       regionStack = [];
       applyRegionStackLevel(0);
       return;
@@ -396,8 +447,6 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
           .sort((a, b) => a.rect.w * a.rect.h - b.rect.w * b.rect.h)[0] ?? null
       : null;
     const uiaRowArea = smallestUiaRow ? smallestUiaRow.rect.w * smallestUiaRow.rect.h : Infinity;
-    // 若 UIA 已有明显小于当前行的紧凑文字/图片叶子（< 行面积 72%），直接复用 UIA；
-    // 否则（如微信 Kids=0 的 ListItem 或满宽文字 DOM）启用行内 WASM 视觉下钻，精确定位文字行/文本块/头像图标。
     const hasTightUiaSubLeaf = candidates.some(
       (c) =>
         c.source === "uia" &&
@@ -406,12 +455,19 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     );
     const subItemInRowMode = Boolean(hasSemanticUiaItem && !hasTightUiaSubLeaf && smallestUiaRow);
 
-    let waitingForWorker = false;
     if (settings.smartSnapElements && ctx.isWasmRegionReady() && (!hasSemanticUiaItem || subItemInRowMode)) {
       const queryBoundCss = subItemInRowMode && smallestUiaRow ? smallestUiaRow.rect : searchBoundCss;
       const queryBoundPhys = ctx.rectCssToPhys(queryBoundCss);
-      if (!skipAsyncVisual) {
-        scheduleVisualRegionQuery(cssX, cssY, phys.x, phys.y, queryBoundPhys, preserveLevel);
+      if (!skipAsyncVisual && ctx.getPhase() === "idle") {
+        visualRunner.enqueue({
+          cssX,
+          cssY,
+          physX: phys.x,
+          physY: phys.y,
+          bounds: queryBoundPhys,
+          preserveLevel,
+          loadSeq: ctx.getSessionLoadSeq(),
+        });
       }
       const cacheFresh =
         cachedVisualRects.length > 0 && Math.hypot(cssX - cachedVisualPos.x, cssY - cachedVisualPos.y) <= 16;
@@ -438,7 +494,6 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
               } else if (vr.kind === VISUAL_KIND_ICON) {
                 if (areaRatio >= 0.65 || clamped.w > 140 || clamped.h > 140) continue;
               } else {
-                // 允许行内紧凑头像/徽章（如微信 200% DPI 下的 88×88 头像常归类为 EDGE/FLOOD）
                 const aspect = Math.max(clamped.w, clamped.h) / Math.max(1, Math.min(clamped.w, clamped.h));
                 if (
                   areaRatio >= 0.55 ||
@@ -477,12 +532,10 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
             });
           }
         }
-      } else if (!skipAsyncVisual && !subItemInRowMode) {
-        waitingForWorker = true;
       }
     }
 
-    // 4. P0-1 零遮罩初始元素（含祖先链与兄弟列表）与单点 UIA 兜底（首帧 0 IPC 即可 Tab/滚轮切换层级）
+    // 4. P0-1 零遮罩初始元素（含祖先链与兄弟列表）兜底（首帧 0 IPC 即可 Tab/滚轮切换层级）
     if (settings.smartSnapElements && !hasSemanticUiaItem && initialElement) {
       const probedInit = initialElement as ProbedElementRectInfo;
       const ib = probedInit.bounds;
@@ -490,17 +543,21 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
         const clamped = clampRectToBounds(ctx.rectPhysToCss(ib.x, ib.y, ib.width, ib.height), searchBoundCss);
         if (clamped && pointInRect(clamped, cssX, cssY) && clamped.w * clamped.h < mon.w * mon.h * 0.92) {
           const initRole = normalizeUiRole(probedInit.role, probedInit.controlTypeId, "custom");
-          const initItemSized =
-            clamped.h <= 140 && clamped.w * clamped.h < mon.w * mon.h * 0.12;
-          const initTier =
-            initRole === "custom" ? (initItemSized ? 2 : 0) : getRoleSemanticTier(initRole);
+          const initItemSized = clamped.h <= 140 && clamped.w * clamped.h < mon.w * mon.h * 0.12;
+          const initTier = initRole === "custom" ? (initItemSized ? 2 : 0) : getRoleSemanticTier(initRole);
           if (initTier === 2) hasSemanticUiaItem = true;
-          pushUniqueCandidate(candidates, clamped, initRole === "custom" ? "UI 控件" : roleToChineseLabel(initRole), 3, {
-            source: "uia",
-            role: initRole,
-            semanticTier: initTier,
-            liveVerified: isCompactAtomicLeaf(initRole, ib.width, ib.height),
-          });
+          pushUniqueCandidate(
+            candidates,
+            clamped,
+            initRole === "custom" ? "UI 控件" : roleToChineseLabel(initRole),
+            3,
+            {
+              source: "uia",
+              role: initRole,
+              semanticTier: initTier,
+              liveVerified: isCompactAtomicLeaf(initRole, ib.width, ib.height),
+            }
+          );
         }
       }
       if (probedInit.ancestors && probedInit.ancestors.length > 0) {
@@ -539,15 +596,6 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
         }
       }
     }
-    if (settings.smartSnapElements && !uiTreeIndex?.hasNodes && uiaCacheRect && pointInRect(uiaCacheRect, cssX, cssY)) {
-      const clampedUia = clampRectToBounds(uiaCacheRect, searchBoundCss);
-      if (clampedUia) {
-        pushUniqueCandidate(candidates, clampedUia, "UI 控件", 3, {
-          source: "uia",
-          semanticTier: 2,
-        });
-      }
-    }
 
     // 5. Outer hierarchy levels: window & monitor
     if (matchedWin) {
@@ -569,84 +617,35 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
       return b.priority - a.priority;
     });
 
-    // 6. 精确最内层子项优先（支持逐级缩小与放大）：
-    // - 鼠标移至列表项留白处 -> 框选列表项；移入内部文字/图标/头像/按钮 -> 自动缩小为框选该子项；
-    // - candidates 已按面积升序排列，滚轮 / Tab 可在「文字/图标 -> 列表项 -> 列表 -> 面板 -> 窗口 -> 屏幕」间逐级放大或缩小。
     const defaultIdx = 0;
-
     if (preserveLevel && hoverSnapRect && pointInRect(hoverSnapRect, cssX, cssY)) {
       const matchIdx = candidates.findIndex((c) => rectsAlmostEqual(c.rect, hoverSnapRect));
       if (matchIdx >= 0) {
-        clearSnapDeferTimers();
+        deferredCoarseWindowJump = false;
         regionStack = candidates;
         applyRegionStackLevel(matchIdx);
         return;
       }
     }
 
-    const nextTarget = candidates[defaultIdx];
-
-    // 7. Suppress async Worker gap flash
-    if (!preserveLevel && waitingForWorker && lockedSnapCandidate && hoverSnapRect && nextTarget) {
-      const curArea = Math.max(1, lockedSnapCandidate.rect.w * lockedSnapCandidate.rect.h);
-      const nextArea = nextTarget.rect.w * nextTarget.rect.h;
-      if (nextArea > curArea * 2.5 && distPointToRect(cssX, cssY, lockedSnapCandidate.rect) <= 40) {
-        if (visualWaitTimer) window.clearTimeout(visualWaitTimer);
-        visualWaitTimer = window.setTimeout(() => {
-          visualWaitTimer = null;
-          if (ctx.getPhase() === "idle") {
-            const cp = ctx.getCursorPos();
-            rebuildRegionStack(cp.x, cp.y, false, true);
-          }
-        }, 55);
-        return;
-      }
-    }
-
-    // 8. Schmitt Trigger expansion hysteresis (0ms for text <-> row, 110ms for giant container jump)
+    // 在 P1 宿主快照模式下，移入同窗口未缓存区域时避免在 <1ms hitTest 返回前闪现 1 帧整窗巨框
+    const nextTop = candidates[defaultIdx];
     if (
+      deferCoarseJumpForHostHitTest &&
       !preserveLevel &&
       !userLockedLevel &&
+      nextTop &&
+      nextTop.source === "window" &&
       lockedSnapCandidate &&
-      hoverSnapRect &&
-      nextTarget &&
-      !rectsAlmostEqual(lockedSnapCandidate.rect, nextTarget.rect)
+      lockedSnapCandidate.source === "uia" &&
+      uiaQuery &&
+      lockedSnapCandidate.windowIdx === uiaQuery.topWindowOrigIdx
     ) {
-      const curArea = Math.max(1, lockedSnapCandidate.rect.w * lockedSnapCandidate.rect.h);
-      const nextArea = nextTarget.rect.w * nextTarget.rect.h;
-      const curRect = lockedSnapCandidate.rect;
-      const nextRect = nextTarget.rect;
-      const enclosesCurrent =
-        nextRect.x <= curRect.x + 6 &&
-        nextRect.y <= curRect.y + 6 &&
-        nextRect.x + nextRect.w >= curRect.x + curRect.w - 6 &&
-        nextRect.y + nextRect.h >= curRect.y + curRect.h - 6;
-      const isSubItemToRowExit =
-        (lockedSnapCandidate.role === "text" ||
-          lockedSnapCandidate.role === "image" ||
-          lockedSnapCandidate.role === "button") &&
-        nextTarget.source === "uia" &&
-        nextTarget.semanticTier === 2;
-      const isSuddenExpansion = !isSubItemToRowExit && nextArea > curArea * 3.0 && enclosesCurrent;
-
-      if (isSuddenExpansion) {
-        pendingExpansionCommit = { stack: candidates, levelIdx: defaultIdx };
-        if (!expansionHysteresisTimer) {
-          expansionHysteresisTimer = window.setTimeout(() => {
-            expansionHysteresisTimer = null;
-            const commit = pendingExpansionCommit;
-            pendingExpansionCommit = null;
-            if (commit && ctx.getPhase() === "idle") {
-              regionStack = commit.stack;
-              applyRegionStackLevel(commit.levelIdx);
-            }
-          }, 110);
-        }
-        return;
-      }
+      deferredCoarseWindowJump = true;
+      return;
     }
 
-    clearSnapDeferTimers();
+    deferredCoarseWindowJump = false;
     regionStack = candidates;
     applyRegionStackLevel(defaultIdx);
   }
@@ -654,29 +653,26 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
   function updateSmartSnap(cssX: number, cssY: number): void {
     const settings = ctx.getSettings();
     if (!settings.smartSnapWindows) {
-      clearSnapDeferTimers();
       regionStack = [];
       applyRegionStackLevel(0);
       return;
     }
 
-    if (
-      initialRevealPos &&
-      Math.hypot(cssX - initialRevealPos.x, cssY - initialRevealPos.y) >= 3
-    ) {
+    if (initialRevealPos && Math.hypot(cssX - initialRevealPos.x, cssY - initialRevealPos.y) >= 3) {
       initialRevealPos = null;
     }
 
-    if (uiaCacheRect && !pointInRect(uiaCacheRect, cssX, cssY)) {
-      uiaCacheRect = null;
-    }
-
-    const nowMove = performance.now();
-    const moveDt = Math.max(1, nowMove - lastMoveAt);
-    const moveDist = lastMoveAt > 0 ? Math.hypot(cssX - lastMovePos.x, cssY - lastMovePos.y) : 0;
-    const isFastMove = lastMoveAt > 0 && moveDt < 80 && moveDist / moveDt > 1.25;
-    lastMovePos = { x: cssX, y: cssY };
-    lastMoveAt = nowMove;
+    const hostSnapActive =
+      settings.smartSnapElements && ctx.isHostUiSnapshotActive() && isHostUiProbeSupported();
+    const willRunHostHitTest =
+      hostSnapActive &&
+      Math.hypot(cssX - lastHitTestPos.x, cssY - lastHitTestPos.y) >= 3 &&
+      !(
+        lockedSnapCandidate &&
+        lockedSnapCandidate.source === "uia" &&
+        lockedSnapCandidate.liveVerified &&
+        pointInRect(lockedSnapCandidate.rect, cssX, cssY)
+      );
 
     const distVisual = Math.hypot(cssX - lastVisualQueryPos.x, cssY - lastVisualQueryPos.y);
     const insideCurrent = hoverSnapRect !== null && pointInRect(hoverSnapRect, cssX, cssY);
@@ -685,28 +681,12 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     }
     if (!insideCurrent || distVisual >= 3) {
       lastVisualQueryPos = { x: cssX, y: cssY };
-      rebuildRegionStack(cssX, cssY, insideCurrent && userLockedLevel, isFastMove);
-      if (isFastMove) {
-        if (settleSnapTimer) window.clearTimeout(settleSnapTimer);
-        settleSnapTimer = window.setTimeout(() => {
-          settleSnapTimer = null;
-          if (ctx.getPhase() === "idle") {
-            const cp = ctx.getCursorPos();
-            lastVisualQueryPos = { x: -9999, y: -9999 };
-            updateSmartSnap(cp.x, cp.y);
-          }
-        }, 45);
-      } else if (settleSnapTimer) {
-        window.clearTimeout(settleSnapTimer);
-        settleSnapTimer = null;
-      }
+      rebuildRegionStack(cssX, cssY, insideCurrent && userLockedLevel, false, willRunHostHitTest);
     }
-    if (isFastMove) return;
 
     if (!settings.smartSnapElements) return;
-    const hostSnapActive = ctx.isHostUiSnapshotActive() && isHostUiProbeSupported();
 
-    // 若当前落点已命中经实时 ElementFromPoint 验证过的叶子控件且仍在框内，0ms 直接复用，无需重复探测
+    // 已命中经实时 ElementFromPoint 验证过的紧凑原子叶子且仍在框内，0ms 直接复用
     const isAlreadyLiveLeaf = Boolean(
       lockedSnapCandidate &&
         lockedSnapCandidate.source === "uia" &&
@@ -715,155 +695,29 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     );
     if (isAlreadyLiveLeaf) return;
 
-    const scheduleDeepInspect = (delayMs: number) => {
-      const movedDist = Math.hypot(cssX - lastInspectCursor.x, cssY - lastInspectCursor.y);
-      const now = performance.now();
-      if (inspectDebounceTimer) window.clearTimeout(inspectDebounceTimer);
-      if (movedDist < 3 && now - lastInspectAt < 90) return;
-      inspectDebounceTimer = window.setTimeout(() => {
-        inspectDebounceTimer = null;
-        if (ctx.getPhase() !== "idle") return;
-        const cp = ctx.getCursorPos();
-        lastInspectAt = performance.now();
-        lastInspectCursor = { x: cp.x, y: cp.y };
-        const seq = ++inspectSeq;
-        const loadSeq = ctx.getSessionLoadSeq();
-        const p = ctx.cssToPhys(cp.x, cp.y);
-        const session = ctx.getSession();
-        const ax = (session?.virtualX ?? 0) + p.x;
-        const ay = (session?.virtualY ?? 0) + p.y;
-        const curMon = ctx.getMonitorForPoint(cp.x, cp.y);
-
-        // P0-2：宿主常驻 UIA 工作线程 + latest-wins 单槽队列，实时 ElementFromPoint 直钻最深子项
-        void uiProbeInspectAt(ctx.lukit, ax, ay, {
-          includeAncestors: true,
-          includeSiblings: true,
-          maxAncestors: 24,
-          maxSiblings: 64,
-          maxDepth: 48,
-          timeBudgetMs: 45,
-          latestWins: true,
-        })
-          .then((res) => {
-            if (seq !== inspectSeq || loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") return;
-            const elem = res?.element;
-            const b = elem?.bounds;
-            if (!elem || !b || b.width < 8 || b.height < 8) return;
-            const curIdx = ctx.getUiTreeIndex();
-            const curPos = ctx.getCursorPos();
-            if (curIdx?.hasWindows) {
-              const changed = curIdx.ingestInspectElementResult(ax, ay, elem, true);
-              if (changed > 0) {
-                rebuildRegionStack(curPos.x, curPos.y, false, true);
-              }
-            } else {
-              initialElement = elem;
-              const cssRect = clampRectToBounds(ctx.rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
-              if (!cssRect || !pointInRect(cssRect, curPos.x, curPos.y)) return;
-              if (cssRect.w * cssRect.h >= curMon.w * curMon.h * 0.92) return;
-              uiaCacheRect = cssRect;
-              rebuildRegionStack(curPos.x, curPos.y, false, true);
-            }
-          })
-          .catch(() => {});
-      }, delayMs);
-    };
-
-    // P1：只要当前位置不是已 liveVerified 的叶子，移动 >= 3px 立即查询宿主内存 IndexedUiSnapshot（微秒级、零 COM）
-    // 不再被本地缓存中的父容器拦截，避免移入子项时卡死在父级！
     if (hostSnapActive) {
       const distHit = Math.hypot(cssX - lastHitTestPos.x, cssY - lastHitTestPos.y);
       if (distHit >= 3) {
         const p = ctx.cssToPhys(cssX, cssY);
         const session = ctx.getSession();
-        const ax = (session?.virtualX ?? 0) + p.x;
-        const ay = (session?.virtualY ?? 0) + p.y;
         lastHitTestPos = { x: cssX, y: cssY };
-        pendingHitTest = { cssX, cssY, absX: ax, absY: ay };
-
-        if (!hitTestInFlight) {
-          const pumpHitTest = () => {
-            const job = pendingHitTest;
-            if (!job || ctx.getPhase() !== "idle" || !ctx.isHostUiSnapshotActive()) {
-              hitTestInFlight = false;
-              pendingHitTest = null;
-              return;
-            }
-            pendingHitTest = null;
-            hitTestInFlight = true;
-            const seq = ++hitTestSeq;
-            const loadSeq = ctx.getSessionLoadSeq();
-            void uiProbeHitTest(ctx.lukit, job.absX, job.absY, {
-              includeAncestors: true,
-              includeSiblings: true,
-              maxAncestors: 24,
-              maxSiblings: 48,
-              fallbackToUia: false,
-              fallbackToLive: false,
-            })
-              .then((res) => {
-                if (seq !== hitTestSeq || loadSeq !== ctx.getSessionLoadSeq() || ctx.getPhase() !== "idle") {
-                  return;
-                }
-                const curPos = ctx.getCursorPos();
-                const curIdx = ctx.getUiTreeIndex();
-                let hitIsAtomicLeaf = false;
-                let hitIsFineSemantic = false;
-                if (res?.hit && res.element) {
-                  const hitRole = normalizeUiRole(
-                    res.element.role,
-                    res.element.controlTypeId,
-                    "unknown"
-                  );
-                  const hb = res.element.bounds;
-                  hitIsAtomicLeaf = Boolean(hb && isCompactAtomicLeaf(hitRole, hb.width, hb.height));
-                  hitIsFineSemantic =
-                    getRoleSemanticTier(hitRole) === 2 || hitRole === "text";
-                  if (curIdx?.hasWindows) {
-                    const changed = curIdx.ingestInspectElementResult(job.absX, job.absY, res.element, false);
-                    if (changed > 0) {
-                      rebuildRegionStack(curPos.x, curPos.y, false, true);
-                    }
-                  } else {
-                    initialElement = res.element;
-                    rebuildRegionStack(curPos.x, curPos.y, false, true);
-                  }
-                }
-                // 快照命中紧凑原子叶子时免重复 COM 往返；命中列表项/链接时适度防抖探测子按钮；
-                // 未命中或仅命中粗粒度容器（list/group/pane/document）时 16ms 内快速下钻并批量拉回同行兄弟项！
-                if (!pendingHitTest && !hitIsAtomicLeaf) {
-                  if (hitIsFineSemantic) {
-                    if (Math.hypot(curPos.x - lastInspectCursor.x, curPos.y - lastInspectCursor.y) >= 6) {
-                      scheduleDeepInspect(45);
-                    }
-                  } else {
-                    scheduleDeepInspect(16);
-                  }
-                }
-              })
-              .catch(() => {})
-              .finally(() => {
-                if (pendingHitTest && loadSeq === ctx.getSessionLoadSeq() && ctx.getPhase() === "idle") {
-                  pumpHitTest();
-                } else {
-                  hitTestInFlight = false;
-                }
-              });
-          };
-          pumpHitTest();
-        }
+        hitTestRunner.enqueue({
+          absX: (session?.virtualX ?? 0) + p.x,
+          absY: (session?.virtualY ?? 0) + p.y,
+          loadSeq: ctx.getSessionLoadSeq(),
+        });
       } else if (
         !lockedSnapCandidate ||
         lockedSnapCandidate.source !== "uia" ||
         (lockedSnapCandidate.semanticTier ?? 0) < 2
       ) {
-        scheduleDeepInspect(20);
+        enqueueDeepInspect(cssX, cssY);
       }
       return;
     }
 
-    // 兼容模式（旧宿主无 IndexedUiSnapshot）：直接走 P0-2 常驻 UIA 线程（latestWins: true）
-    scheduleDeepInspect(28);
+    // 兼容模式（旧宿主无 IndexedUiSnapshot）：直接走常驻 UIA 线程单槽队列
+    enqueueDeepInspect(cssX, cssY);
   }
 
   function invalidateAndRefresh(cssX: number, cssY: number): void {
@@ -871,15 +725,8 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
     updateSmartSnap(cssX, cssY);
   }
 
-  function setInitialUiaRect(rect: Rect | null): void {
-    uiaCacheRect = rect;
-  }
-
   function setInitialElement(elem: ElementRectInfo | null): void {
     initialElement = elem;
-    if (!elem) {
-      uiaCacheRect = null;
-    }
   }
 
   function isFineCandidate(c: SnapCandidate | null): boolean {
@@ -888,7 +735,6 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
 
   /**
    * PixPin 风格首帧一步亮框：同步产出初始吸附结果，不触发延迟二次单点探测或异步视觉收缩。
-   * 若首帧已拿到精细控件框，锁定静止态，后续后台 UI 树与 WASM 仅静默预热，直到鼠标移动。
    */
   function revealInitialSnap(cssX: number, cssY: number): void {
     initialRevealPos = { x: cssX, y: cssY };
@@ -923,11 +769,9 @@ export function createSmartSnapController(ctx: SmartSnapContext) {
   return {
     reset,
     invalidateAndRefresh,
-    setInitialUiaRect,
     setInitialElement,
     revealInitialSnap,
     onBackgroundSourceReady,
-    clearSnapDeferTimers,
     rebuildRegionStack,
     updateSmartSnap,
     stepRegionLevel,

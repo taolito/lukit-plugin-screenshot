@@ -41,16 +41,17 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
 
     const magCanvas = document.createElement("canvas");
     magCanvas.className = "magnifier-canvas";
-    magCanvas.width = 156;
-    magCanvas.height = 104;
+    // 15×11 源像素整数 10× 放大至 150×110，中心像素 (7, 5) 严格对齐无半像素偏移
+    magCanvas.width = 150;
+    magCanvas.height = 110;
     magCtx = magCanvas.getContext("2d")!;
     magCtx.imageSmoothingEnabled = false;
 
     magSrcCanvas = document.createElement("canvas");
     magSrcCanvas.width = 15;
-    magSrcCanvas.height = 10;
+    magSrcCanvas.height = 11;
     magSrcCtx = magSrcCanvas.getContext("2d")!;
-    magSrcImg = magSrcCtx.createImageData(15, 10);
+    magSrcImg = magSrcCtx.createImageData(15, 11);
 
     const meta = document.createElement("div");
     meta.className = "magnifier-meta";
@@ -98,8 +99,8 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
     const mon = deps.getMonitorForPoint(cursorPos.x, cursorPos.y);
 
     const s = deps.getMonitorUiScaleAt(cursorPos.x, cursorPos.y);
-    const boxW = 160 * s;
-    const boxH = 168 * s;
+    const boxW = 154 * s;
+    const boxH = 174 * s;
     const off = 20 * s;
     const offFlip = 18 * s;
     const pad = 8 * s;
@@ -132,7 +133,7 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
         const x0 = phys.x - 7;
         const y0 = phys.y - 5;
         let di = 0;
-        for (let dy = 0; dy < 10; dy++) {
+        for (let dy = 0; dy < 11; dy++) {
           const sy = y0 + dy;
           const inY = sy >= 0 && sy < sh;
           const rowOff = inY ? sy * sw * 4 : 0;
@@ -155,12 +156,12 @@ export function createMagnifierController(deps: MagnifierControllerDeps): Magnif
         }
         magSrcCtx.putImageData(magSrcImg, 0, 0);
         magCtx.imageSmoothingEnabled = false;
-        magCtx.drawImage(magSrcCanvas, 0, 0, 15, 10, 0, 0, 156, 104);
+        magCtx.drawImage(magSrcCanvas, 0, 0, 15, 11, 0, 0, 150, 110);
       }
 
       magCtx.strokeStyle = "rgba(58, 160, 255, 0.95)";
       magCtx.lineWidth = 1.5;
-      magCtx.strokeRect(72.5, 47.5, 11, 10);
+      magCtx.strokeRect(70.5, 50.5, 9, 9);
 
       if (magCoordEl) magCoordEl.textContent = `${phys.x}, ${phys.y}`;
       if (magSwatchEl) magSwatchEl.style.backgroundColor = `rgb(${r},${g},${b})`;
