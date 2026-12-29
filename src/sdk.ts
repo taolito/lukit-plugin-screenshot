@@ -1,6 +1,7 @@
 import {
   createLukitClient,
   type DesktopWindowInfo,
+  type ElementRectInfo,
   type LukitClient,
   type OcrLine,
   type OcrResult,
@@ -59,6 +60,12 @@ export interface CaptureSessionPayload {
   scaleFactor: number;
   displays: DisplayBounds[];
   windows: DesktopWindowInfo[];
+  /** P0-1 抓屏同步返回的物理光标坐标（来自 screen.capture 或 listDisplays，首帧免额外 getCursor IPC） */
+  cursor?: { x: number; y: number } | null;
+  /** P0-1 抓屏并行探测的零遮罩初始悬停 UI 元素（含祖先链与兄弟节点） */
+  initialElement?: ElementRectInfo | null;
+  /** P0-1/P1 宿主是否已在后台预热内存空间索引（IndexedUiSnapshot） */
+  uiSnapshotPreloading?: boolean;
   mode: "capture" | "ocr" | "long" | "gif";
   createdAt: number;
 }

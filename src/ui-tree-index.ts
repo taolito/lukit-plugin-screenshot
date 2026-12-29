@@ -5,13 +5,73 @@ const CELL_SIZE = 64;
 /** UIA 角色中不适合作为独立截图吸附目标的噪声节点 */
 const IGNORED_ROLES = new Set<string>(["separator", "thumb", "toolTip"]);
 
-/** 语义叶容器角色（对标 PixPin 默认首选吸附层：列表项、按钮、标签页、输入框等） */
+/** Windows UIA_CONTROLTYPE_ID -> 归一化语义角色映射（确保 50005=hyperlink 等控件即使缺少 role 字段也不被降级为普通容器） */
+const UIA_CONTROL_TYPE_TO_ROLE: Record<number, UiElementRole> = {
+  50000: "button",
+  50002: "checkbox",
+  50003: "combobox",
+  50004: "edit",
+  50005: "hyperlink",
+  50006: "image",
+  50007: "listItem",
+  50008: "list",
+  50009: "menu",
+  50010: "menuBar",
+  50011: "menuItem",
+  50012: "progressBar",
+  50013: "radio",
+  50014: "scrollBar",
+  50015: "slider",
+  50016: "spinner",
+  50017: "statusBar",
+  50018: "tab",
+  50019: "tabItem",
+  50020: "text",
+  50021: "toolbar",
+  50022: "toolTip",
+  50023: "tree",
+  50024: "treeItem",
+  50025: "custom",
+  50026: "group",
+  50027: "thumb",
+  50028: "dataGrid",
+  50029: "dataItem",
+  50030: "document",
+  50031: "splitButton",
+  50032: "window",
+  50033: "pane",
+  50034: "header",
+  50035: "headerItem",
+  50036: "table",
+  50037: "titleBar",
+  50038: "separator",
+  50040: "appBar",
+};
+
+/** 归一化 UIA 语义角色：优先使用显式非占位 role，否则按 Windows controlTypeId（如 50005 -> hyperlink）兜底 */
+export function normalizeUiRole(
+  role?: UiElementRole | string | null,
+  controlTypeId?: number | null,
+  fallback: UiElementRole = "custom"
+): UiElementRole {
+  const mapped =
+    typeof controlTypeId === "number" ? UIA_CONTROL_TYPE_TO_ROLE[controlTypeId] : undefined;
+  const r = typeof role === "string" ? role.trim() : "";
+  if (r && r !== "unknown" && r !== "custom") {
+    return r as UiElementRole;
+  }
+  if (mapped) return mapped;
+  return (r || fallback) as UiElementRole;
+}
+
+/** 语义叶容器角色（对标 PixPin 默认首选吸附层：列表项、超链接项 50005、按钮、标签页、输入框等） */
 const SEMANTIC_ITEM_ROLES = new Set<string>([
   "listItem",
   "treeItem",
   "dataItem",
   "menuItem",
   "tabItem",
+  "hyperlink",
   "button",
   "splitButton",
   "edit",
@@ -24,8 +84,8 @@ const SEMANTIC_ITEM_ROLES = new Set<string>([
   "image",
 ]);
 
-/** 细粒度子叶节点角色（放在滚轮下钻层，不抢占父级列表项的默认锁行） */
-const SUB_LEAF_ROLES = new Set<string>(["text", "hyperlink", "progressBar"]);
+/** 细粒度子叶节点角色（鼠标落到 text 时可按需回溯父级 hyperlink/listItem，滚轮下钻仍可选中 text 本身） */
+const SUB_LEAF_ROLES = new Set<string>(["text", "progressBar"]);
 
 /** 获取 UIA 角色的语义层级：2=交互/列表项首选层，1=内部文字碎片层，0=结构容器层 */
 export function getRoleSemanticTier(role: UiElementRole): number {
@@ -105,6 +165,7 @@ export interface UiTreeHit {
   parentIdx: number;
   windowIdx: number;
   semanticTier: number;
+  liveVerified?: boolean;
 }
 
 interface IndexedWindow {
@@ -146,6 +207,8 @@ export class UiTreeSpatialIndex {
   private readonly cells: number[][];
   /** 通过父子节点几何排布自动识别的列表项/工具栏项下标集合（兼容 WebView2/Electron 中 role=group/pane/custom 的列表） */
   private readonly geometricItemSet = new Set<number>();
+  /** 已通过实时 ElementFromPoint 精确验证的最深子叶节点（回访时免重复 live 探测） */
+  private readonly liveVerifiedSet = new Set<number>();
 
   constructor(
     snapshot: UiTreeSnapshotResult,
@@ -155,7 +218,10 @@ export class UiTreeSpatialIndex {
     this.source = snapshot.source || "unknown";
     this.elapsedMs = snapshot.elapsedMs || 0;
     this.truncated = Boolean(snapshot.truncated);
-    this.nodes = [...(snapshot.nodes ?? [])];
+    this.nodes = (snapshot.nodes ?? []).map((n) => ({
+      ...n,
+      role: normalizeUiRole(n.role, n.controlTypeId),
+    }));
 
     // 1. 过滤掉本插件浮层与系统噪声窗口，保持宿主的 Z-Order（0 = 最前）
     const rawWins = snapshot.windows ?? [];
@@ -381,7 +447,12 @@ export class UiTreeSpatialIndex {
    * 3) 命中叶子元素本身（位于文字/图标上时保留叶子角色，位于整行留白时同步归入行组）
    * 返回本次新增或提升语义层级的节点数。
    */
-  ingestInspectElementResult(absX: number, absY: number, elem: ElementRectInfo): number {
+  ingestInspectElementResult(
+    absX: number,
+    absY: number,
+    elem: ElementRectInfo & { role?: UiElementRole; controlTypeId?: number },
+    isLiveProbe = false
+  ): number {
     const topWin = this.findTopWindowAt(absX, absY);
     if (!topWin) return 0;
 
@@ -421,10 +492,10 @@ export class UiTreeSpatialIndex {
           if (ex.windowIdx !== topWin.origIdx) continue;
           const eb = ex.bounds;
           if (
-            Math.abs(eb.x - bounds.x) <= 4 &&
-            Math.abs(eb.y - bounds.y) <= 4 &&
-            Math.abs(eb.width - bounds.width) <= 6 &&
-            Math.abs(eb.height - bounds.height) <= 6
+            Math.abs(eb.x - bounds.x) <= 2 &&
+            Math.abs(eb.y - bounds.y) <= 2 &&
+            Math.abs(eb.width - bounds.width) <= 3 &&
+            Math.abs(eb.height - bounds.height) <= 3
           ) {
             if (promoteGeometric && !this.geometricItemSet.has(exIdx)) {
               this.geometricItemSet.add(exIdx);
@@ -467,7 +538,7 @@ export class UiTreeSpatialIndex {
     let prevParentIdx = -1;
     for (let i = 0; i < sortedAncestors.length; i++) {
       const anc = sortedAncestors[i];
-      const role = ((anc.role as UiElementRole) || "group") as UiElementRole;
+      const role = normalizeUiRole(anc.role, anc.controlTypeId, "group");
       // 若宿主上溯到 depthOffset === siblingDepthOffset（-1 或 -2）命中列表行，该祖先本身就是当前列表行！
       const isCurrentListRow =
         hasSiblingGroup &&
@@ -489,31 +560,42 @@ export class UiTreeSpatialIndex {
       const baseDepth = sharedParentIdx >= 0 ? this.nodes[sharedParentIdx].depth + 1 : 16;
       for (let i = 0; i < siblings.length; i++) {
         const sib = siblings[i];
-        const role = ((sib.role as UiElementRole) || "listItem") as UiElementRole;
+        const role = normalizeUiRole(sib.role, sib.controlTypeId, "listItem");
         const looksLikeRowItem =
           sib.bounds.width >= 48 && sib.bounds.height >= 18 && sib.bounds.height <= 220;
         upsertNode(sib.bounds, role, sharedParentIdx, baseDepth, looksLikeRowItem);
       }
     }
 
-    // 3. 写入命中点自身（elem.bounds）
+    // 3. 写入命中点自身（elem.bounds）：完整保留真实 role，不再因小尺寸(<48px)或高卡片(>180px)误降级到父级
     if (elem.bounds && elem.bounds.width >= 8 && elem.bounds.height >= 8) {
       const leafParentIdx = ancestorIdxByOffset.get(-1) ?? prevParentIdx;
       const leafDepth = leafParentIdx >= 0 ? this.nodes[leafParentIdx].depth + 1 : 18;
+      const normalizedLeaf = normalizeUiRole(elem.role, elem.controlTypeId, "unknown");
+      const explicitRole =
+        normalizedLeaf !== "unknown" && !IGNORED_ROLES.has(normalizedLeaf)
+          ? normalizedLeaf
+          : undefined;
+      let leafIdx = -1;
       if (hasSiblingGroup && siblingDepthOffset === 0) {
-        // 命中点本身就是列表行（例如指针落在右侧留白处）
-        const rowRole = ((siblings[0]?.role as UiElementRole) || "listItem") as UiElementRole;
+        const rowRole = (explicitRole || (siblings[0]?.role as UiElementRole) || "listItem") as UiElementRole;
         const looksLikeRowItem =
-          elem.bounds.width >= 48 && elem.bounds.height >= 18 && elem.bounds.height <= 220;
-        upsertNode(elem.bounds, rowRole, leafParentIdx, leafDepth, looksLikeRowItem);
+          elem.bounds.width >= 24 && elem.bounds.height >= 16 && elem.bounds.height <= 240;
+        leafIdx = upsertNode(elem.bounds, rowRole, leafParentIdx, leafDepth, looksLikeRowItem);
       } else if (hasSiblingGroup && siblingDepthOffset < 0) {
-        // 命中点是列表行内部的叶子元素（如文字 span 或图标）
         const isTextLike = elem.bounds.height <= 44 && elem.bounds.width >= elem.bounds.height;
-        upsertNode(elem.bounds, isTextLike ? "text" : "custom", leafParentIdx, leafDepth, false);
+        const leafRole = (explicitRole || (isTextLike ? "text" : "button")) as UiElementRole;
+        leafIdx = upsertNode(elem.bounds, leafRole, leafParentIdx, leafDepth, false);
       } else {
-        const looksLikeRowItem =
-          elem.bounds.width >= 48 && elem.bounds.height >= 18 && elem.bounds.height <= 180;
-        upsertNode(elem.bounds, looksLikeRowItem ? "listItem" : "custom", leafParentIdx, leafDepth, looksLikeRowItem);
+        const leafRole = (explicitRole ||
+          (elem.bounds.width >= 48 && elem.bounds.height >= 18 && elem.bounds.height <= 180
+            ? "listItem"
+            : "custom")) as UiElementRole;
+        const promote = explicitRole ? getRoleSemanticTier(explicitRole) === 2 : true;
+        leafIdx = upsertNode(elem.bounds, leafRole, leafParentIdx, leafDepth, promote);
+      }
+      if (isLiveProbe && leafIdx >= 0) {
+        this.liveVerifiedSet.add(leafIdx);
       }
     }
 
@@ -659,17 +741,18 @@ export class UiTreeSpatialIndex {
       for (let i = 0; i < hits.length; i++) {
         const ex = hits[i];
         if (
-          Math.abs(ex.bounds.x - b.x) <= 6 &&
-          Math.abs(ex.bounds.y - b.y) <= 6 &&
-          Math.abs(ex.bounds.width - b.width) <= 8 &&
-          Math.abs(ex.bounds.height - b.height) <= 8
+          Math.abs(ex.bounds.x - b.x) <= 3 &&
+          Math.abs(ex.bounds.y - b.y) <= 3 &&
+          Math.abs(ex.bounds.width - b.width) <= 4 &&
+          Math.abs(ex.bounds.height - b.height) <= 4
         ) {
           dupIdx = i;
           break;
         }
       }
+      const isLive = this.liveVerifiedSet.has(idx);
       if (dupIdx >= 0) {
-        if (tier > hits[dupIdx].semanticTier) {
+        if (tier > hits[dupIdx].semanticTier || (isLive && !hits[dupIdx].liveVerified)) {
           hits[dupIdx] = {
             bounds: b,
             role: node.role,
@@ -679,6 +762,7 @@ export class UiTreeSpatialIndex {
             parentIdx: node.parentIdx,
             windowIdx: node.windowIdx,
             semanticTier: tier,
+            liveVerified: isLive || hits[dupIdx].liveVerified,
           };
         }
       } else {
@@ -691,6 +775,7 @@ export class UiTreeSpatialIndex {
           parentIdx: node.parentIdx,
           windowIdx: node.windowIdx,
           semanticTier: tier,
+          liveVerified: isLive,
         });
       }
     }
