@@ -58,6 +58,7 @@ export interface SnapCandidate {
   parentIdx?: number;
   windowIdx?: number;
   semanticTier?: number;
+  liveVerified?: boolean;
 }
 
 export const COLORS = ["#ff4d4f", "#fbbf24", "#22c55e", "#3aa0ff", "#a855f7", "#ffffff", "#111827"];

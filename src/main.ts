@@ -12,6 +12,7 @@ import {
   toggleAllPinsVisibility,
 } from "./pin-actions";
 import { isSettingsRecordingShortcut, mountSettingsView } from "./settings";
+import { captureScreenWithProbe } from "./ui-probe";
 
 const lukit = getLukit({ bindEscapeKey: false });
 
@@ -61,13 +62,21 @@ async function startCapture(mode: CaptureSessionPayload["mode"] = "capture"): Pr
   try {
     const [displaysRes, capture] = await Promise.all([
       lukit.screen.listDisplays(),
-      lukit.screen.capture({
+      captureScreenWithProbe(lukit, {
         target: "virtual",
         format: "raw_rgba",
         encoding: "frame",
         hideWindow: true,
         restoreWindow: false,
         hideDelayMs: 16,
+        includeInitialElement: true,
+        includeAncestors: true,
+        includeSiblings: true,
+        maxAncestors: 24,
+        maxSiblings: 48,
+        maxDepth: 32,
+        timeBudgetMs: 45,
+        preloadUiSnapshot: true,
       }),
     ]);
 
@@ -98,6 +107,9 @@ async function startCapture(mode: CaptureSessionPayload["mode"] = "capture"): Pr
       scaleFactor: primary?.scaleFactor ?? window.devicePixelRatio ?? 1,
       displays,
       windows: [],
+      cursor: capture.cursor ?? displaysRes.cursor ?? null,
+      initialElement: capture.initialElement,
+      uiSnapshotPreloading: capture.uiSnapshotPreloading,
       mode,
       createdAt: Date.now(),
     };

@@ -1,5 +1,6 @@
 import type { LukitClient } from "@taolito/lukit-plugin-sdk";
 import type { CaptureSessionPayload, DisplayBounds } from "../sdk";
+import { captureScreenWithProbe } from "../ui-probe";
 
 export function waitTwoAnimationFrames(timeoutMs = 60): Promise<void> {
   return new Promise((resolve) => {
@@ -74,16 +75,30 @@ export function decodeFreshCachedSession(
 
 export async function captureSelfSession(
   lukit: LukitClient,
-  mode: CaptureSessionPayload["mode"] = "capture"
+  mode: CaptureSessionPayload["mode"] = "capture",
+  probeOpts?: {
+    includeInitialElement?: boolean;
+    preloadUiSnapshot?: boolean;
+  }
 ): Promise<CaptureSessionPayload> {
+  const includeInitialElement = probeOpts?.includeInitialElement ?? true;
+  const preloadUiSnapshot = probeOpts?.preloadUiSnapshot ?? true;
   const [displaysRes, capture] = await Promise.all([
     lukit.screen.listDisplays(),
-    lukit.screen.capture({
+    captureScreenWithProbe(lukit, {
       target: "virtual",
       format: "raw_rgba",
       encoding: "frame",
       hideWindow: false,
       restoreWindow: false,
+      includeInitialElement,
+      includeAncestors: includeInitialElement,
+      includeSiblings: includeInitialElement,
+      maxAncestors: 24,
+      maxSiblings: 48,
+      maxDepth: 32,
+      timeBudgetMs: 45,
+      preloadUiSnapshot,
     }),
   ]);
   if (!capture.frameId || !capture.frameUrl) {
@@ -111,6 +126,9 @@ export async function captureSelfSession(
     scaleFactor: primary?.scaleFactor ?? window.devicePixelRatio ?? 1,
     displays,
     windows: [],
+    cursor: capture.cursor ?? displaysRes.cursor ?? null,
+    initialElement: capture.initialElement,
+    uiSnapshotPreloading: capture.uiSnapshotPreloading,
     mode,
     createdAt: Date.now(),
   };
