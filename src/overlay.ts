@@ -1,4 +1,9 @@
-import type { DesktopWindowInfo } from "@taolito/lukit-plugin-sdk";
+import type { DesktopWindowInfo, ElementRectInfo } from "@taolito/lukit-plugin-sdk";
+import {
+  isHostUiProbeSupported,
+  uiProbeClearSnapshot,
+  uiProbeInspectAt,
+} from "./ui-probe";
 import {
   getLukit,
   getSelfLabel as getWindowSelfLabel,
@@ -93,6 +98,7 @@ let monitorScales: number[] = [];
 let windowsList: DesktopWindowInfo[] = [];
 let uiTreeIndex: UiTreeSpatialIndex | null = null;
 let wasmRegionReady = false;
+let hostUiSnapshotActive = false;
 
 // Selection & interaction state
 let selection: Rect | null = null;
@@ -338,6 +344,7 @@ const snap = createSmartSnapController({
   getUiTreeIndex: () => uiTreeIndex,
   getWindowsList: () => windowsList,
   isWasmRegionReady: () => wasmRegionReady,
+  isHostUiSnapshotActive: () => hostUiSnapshotActive,
   scaleX,
   scaleY,
   cssToPhys,
@@ -1232,7 +1239,9 @@ async function releaseSessionResources(opts?: { keepFrameId?: string }): Promise
   sessionLoadSeq++;
   clearCanvasBackbuffersImmediate();
   resetInteractiveState();
+  hostUiSnapshotActive = false;
   wasmRegionFreeAsync();
+  void uiProbeClearSnapshot(lukit).catch(() => {});
   rawRgba = null;
   origImageData = null;
   const oldFrameId = session?.frameId;
@@ -1907,55 +1916,71 @@ async function activateSession(directParams?: unknown): Promise<void> {
   const prefetch: {
     cursor: { x: number; y: number } | null;
     windows: DesktopWindowInfo[] | null;
-    elementBounds: { x: number; y: number; width: number; height: number } | null;
+    element: ElementRectInfo | null;
   } = {
-    cursor: null,
+    cursor: fastSession?.cursor ?? null,
     windows: null,
-    elementBounds: null,
+    element: fastSession?.initialElement ?? null,
   };
 
-  let initialInspectDone = false;
-  const cursorPromise = lukit.screen
-    .getCursor()
-    .then((cur) => {
-      if (seq !== sessionLoadSeq || !cur?.cursor) return null;
-      prefetch.cursor = { x: cur.cursor.x, y: cur.cursor.y };
-      return prefetch.cursor;
-    })
-    .catch(() => null);
+  const hashModeInitial = fastSession ? null : parseHashMode();
+  const willSelfCapture = Boolean(!fastSession && hashModeInitial);
 
-  // 光标位置一旦返回（~2ms），立刻单点探测当前悬停控件，与抓屏/帧拉取并行执行
-  const initialInspectPromise: Promise<void> = cursorPromise
-    .then(async (cur) => {
-      if (seq !== sessionLoadSeq || !cur) return;
-      if (settings && !settings.smartSnapElements) return;
-      const res = await lukit.screen
-        .inspectElementAt(cur.x, cur.y, {
+  // P0-1：若抓屏会话已自带 cursor / initialElement（或即将通过 captureSelfSession 并行返回），跳过冗余 IPC
+  let cursorPromise: Promise<{ x: number; y: number } | null> = prefetch.cursor
+    ? Promise.resolve(prefetch.cursor)
+    : willSelfCapture
+      ? Promise.resolve(null)
+      : lukit.screen
+          .getCursor()
+          .then((cur) => {
+            if (seq !== sessionLoadSeq || !cur?.cursor) return null;
+            prefetch.cursor = { x: cur.cursor.x, y: cur.cursor.y };
+            return prefetch.cursor;
+          })
+          .catch(() => null);
+
+  let initialInspectDone =
+    fastSession?.initialElement !== undefined || fastSession?.uiSnapshotPreloading === true;
+  let initialInspectPromise: Promise<void> = Promise.resolve();
+
+  const startFallbackInspect = (targetCursorPromise: Promise<{ x: number; y: number } | null>) => {
+    initialInspectDone = false;
+    initialInspectPromise = targetCursorPromise
+      .then(async (cur) => {
+        if (seq !== sessionLoadSeq || !cur) return;
+        if (settings && !settings.smartSnapElements) return;
+        const res = await uiProbeInspectAt(lukit, cur.x, cur.y, {
           includeAncestors: true,
-          includeSiblings: false,
-          maxAncestors: 16,
-          maxSiblings: 0,
+          includeSiblings: true,
+          maxAncestors: 24,
+          maxSiblings: 48,
           maxDepth: 32,
           timeBudgetMs: 45,
-        })
-        .catch(() => null);
-      if (seq !== sessionLoadSeq) return;
-      const b = res?.element?.bounds;
-      if (!b || b.width < 8 || b.height < 8) return;
-      prefetch.elementBounds = b;
-      // 若超过首帧短等待窗口后才返回，且仍处于首帧静止态（之前仅粗粒度兜底），允许平滑升级一次
-      if (session && phase === "idle") {
-        const curMon = getMonitorForPoint(cursorPos.x, cursorPos.y);
-        const cssRect = clampRectToBounds(rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
-        if (cssRect && cssRect.w * cssRect.h < curMon.w * curMon.h * 0.92) {
-          snap.setInitialUiaRect(cssRect);
+          latestWins: true,
+        }).catch(() => null);
+        if (seq !== sessionLoadSeq) return;
+        const elem = res?.element;
+        const b = elem?.bounds;
+        if (!elem || !b || b.width < 8 || b.height < 8) return;
+        prefetch.element = elem;
+        if (session && phase === "idle") {
+          snap.setInitialElement(elem);
+          if (uiTreeIndex?.hasWindows) {
+            uiTreeIndex.ingestInspectElementResult(cur.x, cur.y, elem, true);
+          }
           snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
         }
-      }
-    })
-    .finally(() => {
-      initialInspectDone = true;
-    });
+      })
+      .finally(() => {
+        initialInspectDone = true;
+      });
+  };
+
+  // 仅旧宿主（fastSession 未返回 P0-1 initialElement 且非自采模式）在 t=0 启动兜底单点探测
+  if (!initialInspectDone && !willSelfCapture) {
+    startFallbackInspect(cursorPromise);
+  }
 
   const windowsPromise = lukit.screen
     .listWindows({ includeMinimized: false })
@@ -1985,12 +2010,14 @@ async function activateSession(directParams?: unknown): Promise<void> {
         })
         .catch(() => {});
     } else {
-      const hashMode = parseHashMode();
-      if (hashMode) {
-        // 快捷键直开 overlay（带 #mode=...）：跳过旧缓存读取，t=0 立刻原地抓屏并与 settings 并行
+      if (hashModeInitial) {
+        // 快捷键直开 overlay（带 #mode=...）：跳过旧缓存读取，t=0 立刻原地抓屏并与 settings 并行（含 P0-1 初始元素与预热）
         const [loadedSettings, captured] = await Promise.all([
           settingsPromise,
-          captureSelfSession(lukit, hashMode),
+          captureSelfSession(lukit, hashModeInitial, {
+            includeInitialElement: settings ? settings.smartSnapElements : true,
+            preloadUiSnapshot: settings ? settings.smartSnapWindows : true,
+          }),
         ]);
         if (seq !== sessionLoadSeq) {
           void lukit.screen.releaseFrame({ frameId: captured.frameId }).catch(() => {});
@@ -2009,7 +2036,10 @@ async function activateSession(directParams?: unknown): Promise<void> {
         colorFmt = settings.colorFormat;
         nextSession = decodeFreshCachedSession(blob);
         if (!nextSession) {
-          nextSession = await captureSelfSession(lukit, "capture");
+          nextSession = await captureSelfSession(lukit, "capture", {
+            includeInitialElement: settings.smartSnapElements,
+            preloadUiSnapshot: settings.smartSnapWindows,
+          });
           if (seq !== sessionLoadSeq) {
             void lukit.screen.releaseFrame({ frameId: nextSession.frameId }).catch(() => {});
             return;
@@ -2024,9 +2054,39 @@ async function activateSession(directParams?: unknown): Promise<void> {
       inFlightSessionId = nextSession.sessionId;
     }
 
+    // 吸收 P0-1 抓屏会话自带的 cursor 与 initialElement（零额外 IPC、零遮罩干扰）
+    if (nextSession.cursor && !prefetch.cursor) {
+      prefetch.cursor = nextSession.cursor;
+      cursorPromise = Promise.resolve(prefetch.cursor);
+    }
+    if (nextSession.initialElement && !prefetch.element) {
+      prefetch.element = nextSession.initialElement;
+    }
+    const hostHandledInitialProbe =
+      nextSession.initialElement !== undefined || nextSession.uiSnapshotPreloading === true;
+    if (hostHandledInitialProbe) {
+      initialInspectDone = true;
+    } else if (willSelfCapture && settings.smartSnapElements && !prefetch.element) {
+      // 旧宿主自采模式下未返回 initialElement：回退一次单点探测
+      if (!prefetch.cursor) {
+        cursorPromise = lukit.screen
+          .getCursor()
+          .then((cur) => {
+            if (seq !== sessionLoadSeq || !cur?.cursor) return null;
+            prefetch.cursor = { x: cur.cursor.x, y: cur.cursor.y };
+            return prefetch.cursor;
+          })
+          .catch(() => null);
+      }
+      startFallbackInspect(cursorPromise);
+    }
+
     // Cleanly reset prior interactive state & release any previous frame before painting new session
     const prevFrameId = session?.frameId;
     resetInteractiveState();
+    hostUiSnapshotActive = Boolean(
+      settings.smartSnapWindows && nextSession.uiSnapshotPreloading && isHostUiProbeSupported()
+    );
     wasmRegionFreeAsync();
     if (prevFrameId && prevFrameId !== nextSession.frameId) {
       void lukit.screen.releaseFrame({ frameId: prevFrameId }).catch(() => {});
@@ -2061,23 +2121,27 @@ async function activateSession(directParams?: unknown): Promise<void> {
     // Build per-monitor CSS bounds for multi-monitor clamping
     refreshMonitorRectsCss();
 
-    // PixPin 风格一步亮框：若单点 UIA 或窗口列表尚未在抓屏期间返回，最多再等 60ms 短超时兜底
-    const pendingInitialProbes: Promise<unknown>[] = [];
-    if (settings.smartSnapElements && !initialInspectDone && !prefetch.elementBounds) {
-      pendingInitialProbes.push(initialInspectPromise);
-    }
-    if (settings.smartSnapWindows && !prefetch.windows) {
-      pendingInitialProbes.push(windowsPromise);
-    }
-    if (pendingInitialProbes.length > 0) {
-      await Promise.race([
-        Promise.all(pendingInitialProbes),
-        new Promise<void>((resolve) => window.setTimeout(resolve, 60)),
-      ]);
-      if (seq !== sessionLoadSeq) return;
+    // PixPin 风格一步亮框：
+    // P0-1 已在抓屏阶段并行拿回 initialElement（含 bounds/ancestors/siblings/windowBounds）时，0ms 直接亮框，无需再等 60ms！
+    const hasInitialFrameData = Boolean(prefetch.element);
+    if (!hasInitialFrameData) {
+      const pendingInitialProbes: Promise<unknown>[] = [];
+      if (settings.smartSnapElements && !initialInspectDone) {
+        pendingInitialProbes.push(initialInspectPromise);
+      }
+      if (settings.smartSnapWindows && !prefetch.windows) {
+        pendingInitialProbes.push(windowsPromise);
+      }
+      if (pendingInitialProbes.length > 0) {
+        await Promise.race([
+          Promise.all(pendingInitialProbes),
+          new Promise<void>((resolve) => window.setTimeout(resolve, 45)),
+        ]);
+        if (seq !== sessionLoadSeq) return;
+      }
     }
 
-    // 消费已就绪的窗口列表、光标坐标与单点控件，首帧直接亮出最终选框（不先画外层再收缩）
+    // 消费已就绪的窗口列表、光标坐标与零遮罩初始元素，首帧直接亮出最终选框（不先画外层再收缩）
     windowsList =
       prefetch.windows && prefetch.windows.length > 0
         ? prefetch.windows
@@ -2086,18 +2150,13 @@ async function activateSession(directParams?: unknown): Promise<void> {
       const cssPt = rectPhysToCss(prefetch.cursor.x, prefetch.cursor.y, 1, 1);
       cursorPos = { x: cssPt.x, y: cssPt.y };
     }
-    if (prefetch.elementBounds) {
-      const curMon = getMonitorForPoint(cursorPos.x, cursorPos.y);
-      const b = prefetch.elementBounds;
-      const cssRect = clampRectToBounds(rectPhysToCss(b.x, b.y, b.width, b.height), curMon);
-      if (cssRect && cssRect.w * cssRect.h < curMon.w * curMon.h * 0.92) {
-        snap.setInitialUiaRect(cssRect);
-      }
+    if (prefetch.element) {
+      snap.setInitialElement(prefetch.element);
     }
 
     // Reveal painted desktop frame atomically with initial snap box
     bgCanvas.style.visibility = "visible";
-    if (phase === "idle" && (windowsList.length > 0 || prefetch.elementBounds)) {
+    if (phase === "idle" && (windowsList.length > 0 || prefetch.element)) {
       snap.revealInitialSnap(cursorPos.x, cursorPos.y);
       updateSelectionFrameDOM();
     } else {
@@ -2114,6 +2173,37 @@ async function activateSession(directParams?: unknown): Promise<void> {
     if (seq === sessionLoadSeq) {
       inFlightSessionId = null;
     }
+  }
+
+  // P1 宿主内存空间索引模式：在本地仅建轻量空树缓存（0 节点 IPC 传输），增量写入 initialElement 与 ui.hitTest 命中节点
+  const ensureHostBackedLocalIndex = (wins: DesktopWindowInfo[]) => {
+    if (!hostUiSnapshotActive || !session || uiTreeIndex || wins.length === 0) return;
+    const idx = new UiTreeSpatialIndex(
+      {
+        platform: "windows",
+        source: "host-probe",
+        elapsedMs: 0,
+        truncated: false,
+        viewport: {
+          x: session.virtualX,
+          y: session.virtualY,
+          width: session.width,
+          height: session.height,
+        },
+        windows: wins,
+        nodes: [],
+      },
+      IGNORED_WINDOW_TITLES,
+      IGNORED_PROCESS_NAMES
+    );
+    if (prefetch.element && prefetch.cursor) {
+      idx.ingestInspectElementResult(prefetch.cursor.x, prefetch.cursor.y, prefetch.element, true);
+    }
+    uiTreeIndex = idx;
+  };
+
+  if (hostUiSnapshotActive && windowsList.length > 0) {
+    ensureHostBackedLocalIndex(windowsList);
   }
 
   // 若 t=0 并行探测尚未返回，在其到达瞬间补刷一次
@@ -2133,15 +2223,24 @@ async function activateSession(directParams?: unknown): Promise<void> {
       if (seq !== sessionLoadSeq || !wins || wins.length === 0) return;
       if (windowsList.length === 0) {
         windowsList = wins;
-        if (phase === "idle") {
-          snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
-        }
+      }
+      if (hostUiSnapshotActive) {
+        ensureHostBackedLocalIndex(wins);
+      }
+      if (phase === "idle") {
+        snap.onBackgroundSourceReady(cursorPos.x, cursorPos.y);
       }
     });
   }
 
-  // Non-blocking background task 2: fetch full-screen UIA Tree Snapshot (静默预热，不扰动静止首帧选框)
-  if (settings.smartSnapWindows && typeof lukit.screen.getUiTreeSnapshot === "function") {
+  // Non-blocking background task 2:
+  // - 新宿主（P1 preloadUiSnapshot=true）：宿主已在 Rust 内存构建 IndexedUiSnapshot，跳过全量 3500 节点 JSON 传输与重复 UIA 遍历！
+  // - 旧宿主兼容回退：继续走 screen.getUiTreeSnapshot 构建本地 UiTreeSpatialIndex。
+  if (
+    settings.smartSnapWindows &&
+    !hostUiSnapshotActive &&
+    typeof lukit.screen.getUiTreeSnapshot === "function"
+  ) {
     const snapBounds = {
       x: session.virtualX,
       y: session.virtualY,
@@ -2163,6 +2262,9 @@ async function activateSession(directParams?: unknown): Promise<void> {
       .then((snapshot) => {
         if (seq !== sessionLoadSeq) return;
         const idx = new UiTreeSpatialIndex(snapshot, IGNORED_WINDOW_TITLES, IGNORED_PROCESS_NAMES);
+        if (prefetch.element && prefetch.cursor) {
+          idx.ingestInspectElementResult(prefetch.cursor.x, prefetch.cursor.y, prefetch.element, true);
+        }
         uiTreeIndex = idx;
         if (idx.windows.length > 0) {
           windowsList = idx.windows;
