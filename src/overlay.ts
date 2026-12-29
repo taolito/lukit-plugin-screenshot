@@ -490,6 +490,16 @@ function setScrimEdgesVisible(visible: boolean): void {
   scrimRightEl.classList.toggle("hidden", !visible);
 }
 
+function setSelectionAnimEnabled(enabled: boolean): void {
+  if (selectionFrameEl) selectionFrameEl.classList.toggle("is-anim", enabled);
+  if (scrimTopEl) {
+    scrimTopEl.classList.toggle("is-anim", enabled);
+    scrimBottomEl.classList.toggle("is-anim", enabled);
+    scrimLeftEl.classList.toggle("is-anim", enabled);
+    scrimRightEl.classList.toggle("is-anim", enabled);
+  }
+}
+
 function updateSelectionFrameDOM(): void {
   if (!selectionFrameEl || !scrimFullEl) return;
 
@@ -511,6 +521,8 @@ function updateSelectionFrameDOM(): void {
 
     if (selectionFrameWasHidden || frameKey !== lastFrameKey) {
       lastFrameKey = frameKey;
+      const shouldAnim = isHover && !selectionFrameWasHidden;
+      setSelectionAnimEnabled(shouldAnim);
       scrimFullEl.classList.add("hidden");
       setScrimEdgesVisible(true);
 
@@ -520,15 +532,15 @@ function updateSelectionFrameDOM(): void {
       const y2 = Math.max(y1, Math.min(vh, ry + rh));
       const midH = Math.max(0, y2 - y1);
 
-      scrimTopEl.style.transform = `translate3d(0,0,0) scale(${vw},${y1})`;
-      scrimBottomEl.style.transform = `translate3d(0,${y2}px,0) scale(${vw},${Math.max(0, vh - y2)})`;
-      scrimLeftEl.style.transform = `translate3d(0,${y1}px,0) scale(${x1},${midH})`;
-      scrimRightEl.style.transform = `translate3d(${x2}px,${y1}px,0) scale(${Math.max(0, vw - x2)},${midH})`;
+      scrimTopEl.style.transform = `translate3d(0px,0px,0px) scale(${vw},${y1})`;
+      scrimBottomEl.style.transform = `translate3d(0px,${y2}px,0px) scale(${vw},${Math.max(0, vh - y2)})`;
+      scrimLeftEl.style.transform = `translate3d(0px,${y1}px,0px) scale(${x1},${midH})`;
+      scrimRightEl.style.transform = `translate3d(${x2}px,${y1}px,0px) scale(${Math.max(0, vw - x2)},${midH})`;
 
       selectionFrameEl.style.setProperty("--ui-scale", String(uiScale));
       selectionFrameEl.classList.remove("hidden", "is-live", "is-live-gif");
       selectionFrameEl.classList.toggle("is-hover", isHover);
-      selectionFrameEl.style.transform = `translate3d(${rx}px,${ry}px,0)`;
+      selectionFrameEl.style.transform = `translate3d(${rx}px,${ry}px,0px)`;
       selectionFrameEl.style.width = `${rw}px`;
       selectionFrameEl.style.height = `${rh}px`;
       selectionFrameWasHidden = false;
@@ -545,6 +557,7 @@ function updateSelectionFrameDOM(): void {
     ocrUi.syncLayerToSelection(selection);
   } else {
     if (!selectionFrameWasHidden) {
+      setSelectionAnimEnabled(false);
       selectionFrameEl.classList.add("hidden");
       selectionFrameWasHidden = true;
       lastFrameKey = "";
@@ -1026,7 +1039,8 @@ function updateSizeBadge(): void {
   const gap = 6 * s;
   const left = Math.max(mon.x + pad, Math.min(mon.x + mon.w - bw - pad, rect.x));
   const top = rect.y - bh - gap >= mon.y + gap ? rect.y - bh - gap : rect.y + gap;
-  sizeBadgeEl.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0) scale(${s})`;
+  sizeBadgeEl.classList.toggle("is-anim", !selection && !wasHidden);
+  sizeBadgeEl.style.transform = `translate3d(${Math.round(left)}px, ${Math.round(top)}px, 0px) scale(${s})`;
 }
 
 function updateToolbarVisibilityAndPosition(): void {
@@ -1174,6 +1188,7 @@ function resetInteractiveState(): void {
     screenCanvas.style.visibility = "visible";
     screenCanvas.style.cursor = "crosshair";
   }
+  setSelectionAnimEnabled(false);
   if (selectionFrameEl) {
     selectionFrameEl.classList.add("hidden");
   }
@@ -1184,7 +1199,10 @@ function resetInteractiveState(): void {
   setScrimEdgesVisible(false);
   if (scrimFullEl) scrimFullEl.classList.add("hidden");
   ocrUi.hideAll();
-  if (sizeBadgeEl) sizeBadgeEl.classList.add("hidden");
+  if (sizeBadgeEl) {
+    sizeBadgeEl.classList.remove("is-anim");
+    sizeBadgeEl.classList.add("hidden");
+  }
   magnifier.hide();
   if (toolbarEl) toolbarEl.classList.add("hidden");
   if (subToolbarEl) subToolbarEl.classList.add("hidden");
