@@ -63,6 +63,7 @@ let isHoveringHud = false;
 let frameCtrl: BorderFrameController;
 let longCtrl: LongCaptureController | null = null;
 let recorderCtrl: RecorderController | null = null;
+let hudStatusDotEl: HTMLSpanElement | null = null;
 
 function isEditableNow(): boolean {
   return hudMode === "gif"
@@ -107,6 +108,7 @@ function buildHudBar(): void {
 
   const dot = document.createElement("span");
   dot.className = "status-dot";
+  hudStatusDotEl = dot;
   dragArea.appendChild(dot);
 
   const statEl = document.createElement("span");
@@ -219,6 +221,10 @@ async function boot(): Promise<void> {
       isHoveringHud: () => isHoveringHud,
       setHoveringHud: (v) => {
         isHoveringHud = v;
+      },
+      onAutoScrollStatus: (st) => {
+        if (!hudStatusDotEl) return;
+        hudStatusDotEl.classList.toggle("is-paused", !st.active && st.level === "warn");
       },
       closeAll: closeSelfAndBorder,
     });
