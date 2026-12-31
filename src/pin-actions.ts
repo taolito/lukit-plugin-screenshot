@@ -60,11 +60,22 @@ export async function pinFromClipboard(lukit: LukitClient, initialText?: string)
   }
 }
 
-export async function toggleAllPinsPassthrough(lukit: LukitClient): Promise<void> {
+export interface PinBatchActionOptions {
+  notifyIfEmpty?: boolean;
+}
+
+export async function toggleAllPinsPassthrough(
+  lukit: LukitClient,
+  opts?: PinBatchActionOptions
+): Promise<void> {
   try {
     const listed = await lukit.window.list();
     const pins = (listed.items ?? []).filter((w) => extractPinInstanceId(w.label) !== null);
     if (pins.length === 0) {
+      if (opts?.notifyIfEmpty) {
+        const settings = await loadSettings(lukit);
+        await notifyUser(lukit, "切换贴图穿透", "当前没有已打开的贴图", settings.showNotification);
+      }
       return;
     }
 
@@ -100,11 +111,18 @@ export async function toggleAllPinsPassthrough(lukit: LukitClient): Promise<void
   }
 }
 
-export async function toggleAllPinsVisibility(lukit: LukitClient): Promise<void> {
+export async function toggleAllPinsVisibility(
+  lukit: LukitClient,
+  opts?: PinBatchActionOptions
+): Promise<void> {
   try {
     const listed = await lukit.window.list();
     const pins = (listed.items ?? []).filter((w) => extractPinInstanceId(w.label) !== null);
     if (pins.length === 0) {
+      if (opts?.notifyIfEmpty) {
+        const settings = await loadSettings(lukit);
+        await notifyUser(lukit, "隐藏/显示全部贴图", "当前没有已打开的贴图", settings.showNotification);
+      }
       return;
     }
 
@@ -224,5 +242,46 @@ export async function pinSelectedText(lukit: LukitClient): Promise<void> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     await notifyUser(lukit, "选中文字贴图失败", msg, true);
+  }
+}
+
+export async function closeAllPins(
+  lukit: LukitClient,
+  opts?: PinBatchActionOptions
+): Promise<void> {
+  try {
+    const listed = await lukit.window.list();
+    const pins = (listed.items ?? []).filter((w) => extractPinInstanceId(w.label) !== null);
+    const runtime = await loadPinRuntimeState(lukit);
+
+    if (pins.length === 0) {
+      if (runtime.passthroughLabels.length > 0 || Object.keys(runtime.hiddenPins).length > 0) {
+        runtime.passthroughLabels = [];
+        runtime.hiddenPins = {};
+        await savePinRuntimeState(lukit, runtime);
+      }
+      if (opts?.notifyIfEmpty) {
+        const settings = await loadSettings(lukit);
+        await notifyUser(lukit, "关闭全部贴图", "当前没有已打开的贴图", settings.showNotification);
+      }
+      return;
+    }
+
+    await Promise.all(
+      pins.map(async (pin) => {
+        const instanceId = extractPinInstanceId(pin.label);
+        if (instanceId) {
+          await lukit.storage.deleteBlob(instanceId).catch(() => {});
+        }
+        await lukit.window.close(pin.label).catch(() => {});
+      })
+    );
+
+    runtime.passthroughLabels = [];
+    runtime.hiddenPins = {};
+    await savePinRuntimeState(lukit, runtime);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    await notifyUser(lukit, "关闭全部贴图失败", msg, true);
   }
 }

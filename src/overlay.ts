@@ -58,6 +58,7 @@ import {
 import { createOverlayExporter } from "./overlay/export";
 import { createSmartSnapController } from "./overlay/snap";
 import { createMagnifierController } from "./overlay/magnifier";
+import { registerTrayMenuClickHandler, syncTrayMenu } from "./tray-menu";
 import { createOcrUiController } from "./overlay/ocr-ui";
 import { createSelectionFrameController } from "./overlay/selection-frame";
 import { createOverlayToolbarController } from "./overlay/toolbar";
@@ -1498,7 +1499,9 @@ function bootOverlayOnce(): void {
 
   // 仅预热后台视觉识别 Worker、主题与配置；主线程 WASM 仅在首次马赛克/模糊时按需懒加载，节省启动争抢与常驻内存
   warmupRegionWorker();
+  registerTrayMenuClickHandler(lukit);
   void syncTheme(lukit).catch(() => {});
+  void syncTrayMenu(lukit).catch(() => {});
   void loadSettings(lukit)
     .then((loaded) => {
       if (!settings) {

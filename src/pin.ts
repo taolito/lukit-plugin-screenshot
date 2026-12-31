@@ -13,6 +13,7 @@ import {
   setPluginWindowPinned,
 } from "./sdk";
 import { smartOcrRecognize } from "./ocr";
+import { registerTrayMenuClickHandler, syncTrayMenu } from "./tray-menu";
 
 const lukit = getLukit({ bindEscapeKey: false });
 const PIN_GLOW_PAD_CSS = 14;
@@ -491,4 +492,6 @@ async function init(): Promise<void> {
   });
 }
 
+registerTrayMenuClickHandler(lukit);
+void syncTrayMenu(lukit).catch(() => {});
 void init();

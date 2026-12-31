@@ -5,11 +5,13 @@ import {
   type CaptureSessionPayload,
 } from "./sdk";
 import {
+  closeAllPins,
   pinFromClipboard,
   pinSelectedText,
   toggleAllPinsPassthrough,
   toggleAllPinsVisibility,
 } from "./pin-actions";
+import { OVERLAY_WINDOW_BASE_OPTS, registerTrayMenuClickHandler, syncTrayMenu } from "./tray-menu";
 import { isSettingsRecordingShortcut, mountSettingsView } from "./settings";
 import { createCaptureSession } from "./overlay/session";
 
@@ -17,20 +19,6 @@ const lukit = getLukit({ bindEscapeKey: false });
 
 let isLaunchingCapture = false;
 let overlayPrewarmStarted = false;
-
-const OVERLAY_WINDOW_BASE_OPTS = {
-  pageId: "overlay",
-  mode: "fullscreen-overlay" as const,
-  display: "virtual" as const,
-  transparent: true,
-  decorations: false,
-  alwaysOnTop: true,
-  resizable: false,
-  excludeFromCapture: true,
-  hideOnBlur: false,
-  reusable: true,
-  performanceProfile: "high" as const,
-};
 
 async function prewarmOverlay(): Promise<void> {
   if (overlayPrewarmStarted) return;
@@ -86,15 +74,7 @@ async function openSettingsInline(): Promise<void> {
 }
 
 async function registerTrayMenu(): Promise<void> {
-  try {
-    await lukit.tray.setMenu([
-      { id: "tray-capture", label: "截图" },
-      { id: "tray-sep", separator: true },
-      { id: "tray-settings", label: "截图设置" },
-    ]);
-  } catch {
-    // tray menu optional
-  }
+  await syncTrayMenu(lukit);
 }
 
 function extractPageIdFromParams(params: unknown): string | null {
@@ -151,6 +131,9 @@ function dispatchFeature(code?: string | null, rawPayload = ""): void {
   } else if (code === "pin-toggle-visibility") {
     clearInlineView();
     void toggleAllPinsVisibility(lukit).finally(() => lukit.escape());
+  } else if (code === "pin-close-all") {
+    clearInlineView();
+    void closeAllPins(lukit).finally(() => lukit.escape());
   } else {
     void startCapture("capture");
   }
@@ -179,12 +162,10 @@ function init(): void {
     dispatchFeature(actionCode, rawPayload);
   });
 
-  lukit.onTrayMenuClick((event) => {
-    if (event.itemId === "tray-capture") {
-      void startCapture("capture");
-    } else if (event.itemId === "tray-settings") {
-      void openSettingsInline();
-    }
+  registerTrayMenuClickHandler(lukit, {
+    onBeforeAction: clearInlineView,
+    onAfterAction: () => lukit.escape(),
+    onFallbackInlineSettings: openSettingsInline,
   });
 
   void syncTheme(lukit).catch(() => {});

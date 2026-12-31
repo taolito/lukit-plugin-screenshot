@@ -9,6 +9,7 @@ import {
 } from "./sdk";
 
 import type { LukitClient } from "@taolito/lukit-plugin-sdk";
+import { registerTrayMenuClickHandler, syncTrayMenu } from "./tray-menu";
 
 let lukit: LukitClient = getLukit({ bindEscapeKey: false });
 let mountedRootEl: HTMLElement | null = null;
@@ -153,6 +154,7 @@ async function render(): Promise<void> {
   } catch {
     // ignore
   }
+  void syncTrayMenu(lukit, shortcutMap);
 
   const renderSwitch = (id: string, on: boolean) =>
     `<button type="button" class="switch-btn ${on ? "on" : ""}" data-switch="${id}" aria-pressed="${on}"></button>`;
@@ -493,5 +495,6 @@ export async function mountSettingsView(
 // 仅在独立打开 settings.html（存在 #settings-root）时自动挂载
 const standaloneRoot = document.getElementById("settings-root");
 if (standaloneRoot) {
+  registerTrayMenuClickHandler(lukit);
   void mountSettingsView(lukit, standaloneRoot);
 }
